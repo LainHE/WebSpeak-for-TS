@@ -58,17 +58,20 @@
     <div v-if="poke" class="demo-poke" data-ws-part="demo.poke-notification" role="status"><Icon name="bell" :size="17" /><span><strong>msicbot</strong> {{ copy.pokedYou }}</span><button type="button" data-ws-part="demo.poke.dismiss" @click="poke = false"><Icon name="close" :size="14" /></button></div>
   </div>
   <SkinLoadRecoveryNotice :error="skinLoadError" :language="language" @use-built-in="switchToBuiltInAfterLoadError" />
+  <InstanceAuthorization :language="language" />
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import Icon from "../components/Icon.vue";
+import InstanceAuthorization from '../components/InstanceAuthorization.vue';
 import "../styles/skin-plugin.css";
 import SkinPluginOutlet from "../components/SkinPluginOutlet.js";
 import LanguageSwitcher from "../components/LanguageSwitcher.vue";
 import SkinLoadRecoveryNotice from "../components/SkinLoadRecoveryNotice.vue";
 import SkinSwitcher, { type SkinOption } from "../components/SkinSwitcher.vue";
 import { saveLocalPreferences } from "../services/local-persistence.js";
+import { resolveSkinMessages } from "../services/skin-content.js";
 import { BUILTIN_ILLUSIA_SKIN_ID, isPublicSkinEnabled } from "../services/skin-catalog.js";
 import { BUILTIN_DARK_SKIN, BUILTIN_LIGHT_SKIN } from "../services/skin-runtime.js";
 import { usePublicSkin } from "../composables/usePublicSkin.js";
@@ -105,6 +108,7 @@ const copy = computed(() => {
   }
   return result;
 });
+const skinMessages = computed(() => resolveSkinMessages(activeSkin.value?.contentData, language.value));
 const selectedChannelId = ref("quiet");
 const activeTab = ref<Tab>("channel");
 const speakingId = ref("illusia");
@@ -139,9 +143,10 @@ function sendMessage() { const text = draft.value.trim(); if (!text) return; mes
 function avatarStyle(name: string) { let hash = 0; for (const char of name) hash = char.charCodeAt(0) + ((hash << 5) - hash); const colors = ["#168f83", "#7b9ed0", "#b99070", "#8b78b9"]; return { background: colors[Math.abs(hash) % colors.length] }; }
 
 const skinPluginContext = computed(() => ({
+  skin: { locale: language.value, messages: skinMessages.value },
   session: {
     status: { connected: true, connecting: false, channelId: selectedChannel.value.id, channelName: selectedChannel.value.name, userName: "illusia" },
-    channels: channels.map((channel, depth) => ({ id: channel.id, name: channel.name, parentId: "", depth, memberCount: channel.members.length, current: channel.id === selectedChannel.value.id })),
+    channels: channels.map((channel, depth) => ({ id: channel.id, name: channel.name, displayName: channel.name, isSpacer: false, spacerAlignment: "", spacerStyle: "", parentId: "", depth, memberCount: channel.members.length, current: channel.id === selectedChannel.value.id })),
     members: selectedChannel.value.members.map((member) => ({
       id: member.id,
       name: member.name,

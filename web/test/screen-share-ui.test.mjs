@@ -6,16 +6,55 @@ import vue from "@vitejs/plugin-vue";
 import { createServer } from "vite";
 import { createRenderer, createSSRApp, nextTick, shallowRef, markRaw } from "vue";
 import { renderToString } from "@vue/server-renderer";
-let vite, useWebClientScreenShare, VoiceMemberCards, VoiceChannelTree;
+let vite, useWebClientScreenShare, VoiceMemberCards, VoiceChannelTree, ChannelMemberPanel;
 const renderer = createRenderer({ createComment: text => ({ text }), createText: text => ({ text }), createElement: () => ({}), insert() {}, remove() {}, setText() {}, setElementText() {}, patchProp() {}, parentNode: () => null, nextSibling: () => null });
 before(async () => {
   vite = await createServer({ configFile: false, plugins: [vue()], root: fileURLToPath(new URL("../", import.meta.url)), server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] }, appType: "custom" });
   ({ useWebClientScreenShare } = await vite.ssrLoadModule("/src/composables/useWebClientScreenShare.ts"));
   ({ default: VoiceMemberCards } = await vite.ssrLoadModule("/src/components/web-client/VoiceMemberCards.vue"));
   ({ default: VoiceChannelTree } = await vite.ssrLoadModule("/src/components/web-client/VoiceChannelTree.vue"));
+  ({ default: ChannelMemberPanel } = await vite.ssrLoadModule("/src/components/web-client/ChannelMemberPanel.vue"));
 });
 after(async () => { await vite?.close(); });
-function mount(t, initialStream = null) {
+
+test("both tree layouts render spacer labels without channel icons/counts, and preserve children and members", async () => {
+  const channels = [
+    { id: "1", parentID: "0", depth: 0, name: "[cspacer0]🏔 后山 🏔", isPermanent: true, members: [{ id: 7, nickname: "Visible member" }] },
+    { id: "2", parentID: "1", depth: 1, name: "[cspacer1]Nested ordinary", isPermanent: true, members: [] },
+    { id: "3", parentID: "0", depth: 0, name: "[*spacer3]★", isPermanent: true, members: [] },
+    { id: "4", parentID: "0", depth: 0, name: "[cspacer4]", isPermanent: true, members: [] },
+    { id: "5", parentID: "0", depth: 0, name: "[cspacer5]<img src=x onerror=alert(1)>", isPermanent: true, members: [] },
+  ];
+  for (const layout of ["default", "server-sidebar"]) {
+    const html = await renderToString(createSSRApp(VoiceChannelTree, {
+      channels, layout, avatarStyle: () => ({}), avatarInitial: name => name[0], isSpeaking: () => false, t: key => key,
+    }));
+    assert.equal((html.match(/data-ws-part="voice.channel-spacer"/g) ?? []).length, 4);
+    assert.equal((html.match(/data-ws-part="voice.channel-tree.icon"/g) ?? []).length, 1);
+    assert.equal((html.match(/data-ws-part="voice.channel-tree.count"/g) ?? []).length, 1);
+    assert.match(html, /Visible member/);
+    assert.match(html, /\[cspacer1\]Nested ordinary/);
+    assert.doesNotMatch(html, /\[cspacer0\]|\[\*spacer3\]|\[cspacer4\]|<img/);
+    assert.match(html, /&lt;img/);
+  }
+});
+
+test("the standard member panel uses the same spacer display and hides only empty spacer hints", async () => {
+  const html = await renderToString(createSSRApp(ChannelMemberPanel, {
+    model: { memberDisplayName: member => member.nickname, isSpeaking: () => false }, query: "",
+    filteredMemberChannels: [
+      { id: "1", parentID: "0", depth: 0, name: "[rspacer0]右侧标题", isPermanent: true, members: [] },
+      { id: "2", parentID: "0", depth: 0, name: "Ordinary", members: [] },
+    ],
+    mobileVisible: true, isMobileViewport: false, volumes: {}, avatarStyle: () => ({}), avatarInitial: name => name[0], rangeStyle: () => ({}), t: key => key,
+  }));
+  assert.match(html, /data-alignment="right"/);
+  assert.match(html, /右侧标题/);
+  assert.doesNotMatch(html, /\[rspacer0\]/);
+  assert.equal((html.match(/noMembersInChannel/g) ?? []).length, 1);
+});
+
+function mount(t, initialStream = null, memberAvatar = () => "") {
   const listeners = new Set(), starts = [], storage = new Map(); let exits = 0, ui;
   class Element {}
   class Video extends Element { srcObject = null; volume = 1; plays = 0; async play() { this.plays++; } }
@@ -26,7 +65,7 @@ function mount(t, initialStream = null) {
     t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key]; });
   }
   const viewing = shallowRef(true), stream = shallowRef(initialStream), volume = shallowRef(.4), streams = [];
-  const app = renderer.createApp({ setup() { ui = useWebClientScreenShare({ streams, viewing, viewingStreamId: shallowRef("s"), remoteStream: stream, remoteVolume: volume, error: shallowRef(""), errorCode: shallowRef(""), startScreenShare: async (...args) => starts.push(args), joinScreenShare() {}, leaveScreenShare() {}, nickname: shallowRef("Self"), avatarStyle: () => ({}), t: key => key }); return () => null; } });
+  const app = renderer.createApp({ setup() { ui = useWebClientScreenShare({ streams, viewing, viewingStreamId: shallowRef("s"), remoteStream: stream, remoteVolume: volume, error: shallowRef(""), errorCode: shallowRef(""), startScreenShare: async (...args) => starts.push(args), joinScreenShare() {}, leaveScreenShare() {}, nickname: shallowRef("Self"), avatarStyle: () => ({}), memberAvatar, t: key => key }); return () => null; } });
   app.mount({});
   return { ui, app, doc, viewing, stream, volume, streams, starts, storage, listeners, exits: () => exits, video: () => markRaw(new Video()), player: () => markRaw(new Element()) };
 }
@@ -48,6 +87,8 @@ test("screen-share player fills the content width, limits height, and letterboxe
   const playerRule = css.match(/:deep\(\.screen-share-player\)\s*\{([^}]*)\}/)?.[1] ?? "";
   const stageRule = css.match(/:deep\(\.screen-share-player-stage\)\s*\{([^}]*)\}/)?.[1] ?? "";
   const videoRule = css.match(/:deep\(\.screen-share-player-video\)\s*\{([^}]*)\}/)?.[1] ?? "";
+  const fullscreenRule = css.match(/:deep\(\.screen-share-player:fullscreen\)\s*\{([^}]*)\}/)?.[1] ?? "";
+  const fullscreenStageRule = css.match(/:deep\(\.screen-share-player:fullscreen \.screen-share-player-stage\)\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(playerRule, /width:\s*100%/);
   assert.doesNotMatch(playerRule, /width:\s*fit-content/);
   assert.match(stageRule, /width:\s*100%/);
@@ -55,6 +96,14 @@ test("screen-share player fills the content width, limits height, and letterboxe
   assert.match(stageRule, /background:\s*#000/);
   assert.match(videoRule, /object-fit:\s*contain/);
   assert.match(videoRule, /background:\s*#000/);
+  assert.match(fullscreenRule, /position:\s*fixed/);
+  assert.match(fullscreenRule, /inset:\s*0/);
+  assert.match(fullscreenRule, /height:\s*100dvh/);
+  assert.match(fullscreenRule, /background:\s*#000/);
+  assert.match(fullscreenStageRule, /height:\s*100%/);
+  assert.match(fullscreenStageRule, /min-height:\s*0/);
+  assert.match(component, /document\.addEventListener\("fullscreenchange", updateStageSize\)/);
+  assert.match(component, /document\.fullscreenElement === player/);
   assert.doesNotMatch(component, /video\.video(?:Width|Height)/, "source dimensions must not resize the player stage");
   assert.doesNotMatch(component, /ResizeObserver/, "player sizing must not create a resize-feedback loop while video starts");
   assert.match(component, /if \(playerElement\.value === next\) return;/, "stable function refs must not rewrite player styles on every render");
@@ -96,6 +145,32 @@ test("known screen owner IDs cannot fall back to another member with the same ni
     f.streams[0] = { streamId: "legacy", ownerPeerId: "unknown", ownerNickname: "Same", source: "browser" };
     assert.equal(f.ui.streamForMember({ id: 8, nickname: "Same" }).streamId, "legacy");
   } finally { f.app.unmount(); }
+});
+
+test("viewers resolve their avatar locally from a client id instead of the roster payload", async t => {
+  // `streams` is a plain array, so `viewers` (a computed) caches its first read:
+  // each scenario needs its own mount.
+  async function avatarFor(viewer, memberAvatar = () => "") {
+    const f = mount(t, null, memberAvatar);
+    try {
+      f.streams[0] = { streamId: "s", viewers: [viewer] };
+      await nextTick();
+      assert.equal(f.ui.viewers.value.length, 1);
+      return f.ui.viewers.value[0].avatar;
+    } finally { f.app.unmount(); }
+  }
+  // Current gateway: the roster carries a client id and the avatar comes from the directory.
+  assert.equal(
+    await avatarFor({ peerId: "v", nickname: "Visitor", clientId: 42 }, clientId => (clientId === 42 ? "data:image/png;base64,LOCAL" : "")),
+    "data:image/png;base64,LOCAL",
+  );
+  // Legacy gateway: the inline avatar still renders.
+  assert.equal(
+    await avatarFor({ peerId: "v", nickname: "Visitor", avatar: "data:image/png;base64,LEGACY" }),
+    "data:image/png;base64,LEGACY",
+  );
+  // Unknown member: degrades to the initial instead of throwing.
+  assert.equal(await avatarFor({ peerId: "v", nickname: "Visitor", clientId: 99 }), "");
 });
 
 test("member cards detect and expose a remote share without depending on local share status", async () => {

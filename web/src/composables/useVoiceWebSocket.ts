@@ -8,6 +8,7 @@ import { createWebRtcTransport } from "../voice/webrtc-transport.js";
 import { createVoiceConnection } from "../voice/connection.js";
 import { createVoiceCommands } from "../voice/commands.js";
 import { createVoiceSessionState } from "../voice/session-state.js";
+import { applySavedMemberVolumes } from "../voice/member-volume-preferences.js";
 import { createAudioDiagnostics, type AudioPermission, type VoiceAudioStatusSample } from "../voice/audio-diagnostics.js";
 export type { AudioPermission, BrowserVoiceAudioStats, VoiceAudioStatusSample } from "../voice/audio-diagnostics.js";
 import type { SinkAudioElement } from "../voice/webrtc-playback.js";
@@ -199,6 +200,7 @@ export function useVoiceWebSocket() {
   const ws = shallowRef<WebSocket | null>(null);
   const serverInfo = shallowRef<VoiceServerInfo | null>(null);
   const state = reactive<VoiceState>({ connected: false, connecting: false, reconnecting: false, reconnectAttempt: 0, reconnectFailed: false, tsClientId: 0, error: "", errorCode: "", microphoneError: "", microphoneErrorCode: "", audioNotice: "", audioNoticeCode: "", channelSwitchedChannelId: "" });
+  const pluginSession = ref("");
   const sessionState = createVoiceSessionState({
     selfId: () => state.tsClientId,
     onMemberRemoved(id) {
@@ -412,11 +414,10 @@ export function useVoiceWebSocket() {
   }
 
   function syncKnownMemberVolumes(): void {
-    for (const member of members) {
-      if (!member.uid) continue;
-      const saved = storedVolumesByUid[member.uid];
-      if (saved !== undefined) volumes[member.id] = Math.max(0, Math.min(4, saved));
-    }
+    const updatedIds = applySavedMemberVolumes(members, storedVolumesByUid, volumes);
+    if (!updatedIds.length) return;
+    for (const clientId of updatedIds) remotePlayback.updateVolume(clientId);
+    syncWebRtcMemberVolumes();
   }
 
   const audioPreferencesReady = loadLocalPreferences().then((preferences) => {
@@ -944,6 +945,7 @@ export function useVoiceWebSocket() {
       RATE_LIMITED: "请求过于频繁，请稍后重试",
       TARGET_NOT_ALLOWED: "此 TeamSpeak 服务器地址不允许连接",
       ACCELERATION_UNAVAILABLE: "当前中继加速不可用，请关闭加速或联系管理员",
+      VOICE_GATEWAY_UNAVAILABLE: "中继语音网关暂不可连接，请检查管理员配置与 HTTPS 证书",
       INVALID_NICKNAME: "请输入有效的昵称",
       INVITE_INVALID: "邀请链接已失效或已被撤销",
       REQUEST_TIMEOUT: "等待 WebSpeak 网关响应超时，请检查网络后重试",
@@ -1022,6 +1024,7 @@ export function useVoiceWebSocket() {
 
   /** All ways a session ends release the same owned media and pending work. */
   function releaseSessionResources(sendScreenStop = false): void {
+    pluginSession.value = "";
     chatGeneration++;
     inputDeviceGeneration++;
     outputDeviceGeneration++;
@@ -1064,6 +1067,7 @@ export function useVoiceWebSocket() {
         state.errorCode = "";
         state.channelSwitchedChannelId = "";
         state.tsClientId = Number(msg.tsClientId) || 0;
+        pluginSession.value = msg.pluginSession ?? "";
         // The mute preference is local to the browser, while TeamSpeak shows
         // the gateway's own client_input_muted flag to other clients. Send it
         // as soon as the session is ready so a muted reconnect is visible to
@@ -1415,6 +1419,7 @@ export function useVoiceWebSocket() {
   }
 
   return {
+    pluginSession,
     ...screenShare.api,
     ws,
     state,

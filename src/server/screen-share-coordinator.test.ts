@@ -4,16 +4,26 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { ScreenShareCoordinator, type ScreenShareParticipant } from "./screen-share-coordinator.js";
 import { parseServerMessage, type ServerMessage } from "../shared/server-messages.js";
 import type { ScreenShareClientMessage } from "../shared/screen-share.js";
+import type { Logger } from "../logger.js";
 
 function fixture() {
   const entries = new Map<string, ScreenShareParticipant>();
   const messages: Array<{ to: string; message: ServerMessage }> = [];
   const commands: Array<{ from: string; command: string }> = [];
+  const logs: Array<{ context: Record<string, unknown>; message: string }> = [];
   const send = (to: string, message: ServerMessage) => {
     assert.ok(parseServerMessage(JSON.parse(JSON.stringify(message))), `invalid message: ${message.type}`);
     messages.push({ to, message });
+    return true;
   };
-  const coordinator = new ScreenShareCoordinator(entries, send, { debug() {}, warn() {} });
+  const debug = ((contextOrMessage: Record<string, unknown> | string, message?: string) => {
+    logs.push({ context: typeof contextOrMessage === "string" ? {} : contextOrMessage, message: message ?? contextOrMessage.toString() });
+  }) as Logger["debug"];
+  const info = ((contextOrMessage: Record<string, unknown> | string, message?: string) => {
+    logs.push({ context: typeof contextOrMessage === "string" ? {} : contextOrMessage, message: message ?? contextOrMessage.toString() });
+  }) as Logger["info"];
+  const warn = (() => {}) as Logger["warn"];
+  const coordinator = new ScreenShareCoordinator(entries, send, { debug, info, warn });
   function participant(id: string, clientId: number, channel = 1n, host = "first.example") {
     const entry: ScreenShareParticipant = {
       id, nickname: id, screenPeerId: `peer-${id}`, target: { host, port: 9987 }, members: new Map([[clientId, {}]]),
@@ -41,7 +51,7 @@ function fixture() {
     assert.ok(share);
     return share.streamId;
   }
-  return { entries, messages, commands, coordinator, participant, handle, list, start };
+  return { entries, messages, commands, logs, coordinator, participant, handle, list, start };
 }
 
 test("sharing is isolated by server and channel, and only its owner can stop it", () => {
@@ -78,6 +88,43 @@ test("signaling permits owner-viewer pairs but rejects viewer-to-viewer injectio
   f.handle(left, { type: "screenShareSignal", streamId, targetPeerId: owner.screenPeerId, signal: { kind: "offer", sdp: "offer" } });
   assert.equal(f.messages.at(-1)?.to, owner.id);
   assert.equal(f.messages.at(-1)?.message.type, "screenShareSignal");
+});
+
+test("screen-share diagnostics trace the native viewer handshake without logging SDP or ICE contents", async () => {
+  const f = fixture();
+  const owner = f.participant("owner", 1);
+  const streamId = f.start(owner);
+  f.coordinator.handleNotification(owner, { name: "notifystreamstarted", params: { id: "ts-stream-1", clid: "1" } });
+
+  f.coordinator.handleNotification(owner, { name: "notifyjoinstreamrequest", params: { id: "wrong-stream", clid: "17" } });
+  f.coordinator.handleNotification(owner, { name: "notifyjoinstreamrequest", params: { id: "ts-stream-1", clid: "17" } });
+  assert.ok(f.messages.some(({ to, message }) => to === owner.id && message.type === "screenShareNativeViewerJoined"));
+
+  f.handle(owner, {
+    type: "screenShareSignal",
+    streamId,
+    targetPeerId: "ts-viewer-17",
+    signal: { kind: "offer", sdp: "private-sdp-marker" },
+  });
+  f.coordinator.handleNotification(owner, {
+    name: "notifystreamsignaling",
+    params: { id: "ts-stream-1", clid: "17", json: JSON.stringify({ cmd: "answer", args: { answer: "private-answer-marker" } }) },
+  });
+  f.coordinator.handleNotification(owner, {
+    name: "notifystreamsignaling",
+    params: { id: "ts-stream-1", clid: "17", json: JSON.stringify({ cmd: "iceCandidate", args: { sdp: "private-candidate-marker", mid: "video", mLine: 0 } }) },
+  });
+  await nextTurn();
+
+  assert.ok(f.logs.some(({ message }) => message === "TeamSpeak screen-share join request did not match an active browser stream"));
+  assert.ok(f.logs.some(({ message }) => message === "Forwarded TeamSpeak screen-share join request to browser owner"));
+  assert.ok(f.logs.some(({ message, context }) => message === "Forwarded browser screen-share signaling to TeamSpeak viewer" && context.signalKind === "offer"));
+  assert.ok(f.logs.some(({ message, context }) => message === "Forwarded TeamSpeak screen-share signaling to browser owner" && context.signalKind === "answer"));
+  assert.ok(f.logs.some(({ message, context }) => message === "Forwarded TeamSpeak screen-share signaling to browser owner" && context.signalKind === "iceCandidate"));
+  const serializedLogs = JSON.stringify(f.logs);
+  assert.equal(serializedLogs.includes("private-sdp-marker"), false);
+  assert.equal(serializedLogs.includes("private-answer-marker"), false);
+  assert.equal(serializedLogs.includes("private-candidate-marker"), false);
 });
 
 test("another member moving channels cannot stop the owner's share or evict its viewer", () => {
@@ -356,4 +403,67 @@ test("native removal notification and acknowledgement publish only one viewer-le
   await nextTurn();
   assert.equal(f.list(owner)[0]?.viewerCount, 0);
   assert.equal(f.messages.filter(({ message }) => message.type === "screenShareViewerLeft").length, 1);
+});
+
+test("the viewer roster references members by client id instead of inlining avatars", () => {
+  const f = fixture();
+  const owner = f.participant("owner", 1);
+  const streamId = f.start(owner);
+  // Give every viewer the largest avatar the gateway will still accept.
+  const avatar = `data:image/png;base64,${"A".repeat(128 * 1024 - 22)}`;
+  const viewers = Array.from({ length: 8 }, (_, index) => {
+    const clientId = index + 2;
+    const viewer = f.participant(`viewer-${index}`, clientId);
+    const member = viewer.members.get(clientId);
+    assert.ok(member);
+    member.avatar = avatar;
+    f.handle(viewer, { type: "screenShareJoin", streamId });
+    return { viewer, clientId };
+  });
+  const roster = f.messages
+    .filter(({ to, message }) => to === owner.id && message.type === "screenShareViewerCount")
+    .at(-1)?.message;
+  assert.ok(roster?.type === "screenShareViewerCount");
+  const rosterViewers = roster.viewers ?? [];
+  assert.equal(rosterViewers.length, viewers.length);
+  // Eight 128 KiB avatars would be ~1 MB. The roster is rebroadcast to the whole
+  // channel on every join/leave, so it must not scale with avatar size at all.
+  const bytes = Buffer.byteLength(JSON.stringify(roster));
+  assert.ok(bytes < 16 * 1024, `roster payload must stay small regardless of avatars, got ${bytes} bytes`);
+  assert.deepEqual(
+    rosterViewers.map(viewer => viewer.clientId).sort((left, right) => left! - right!),
+    viewers.map(({ clientId }) => clientId).sort((left, right) => left - right),
+    "each roster entry must carry the TeamSpeak client id so the client can resolve the avatar locally",
+  );
+  for (const viewer of rosterViewers) {
+    assert.equal("avatar" in viewer, false, "the roster must not inline avatars");
+  }
+});
+
+test("a viewer whose entry disappeared no longer inflates the announced count", () => {
+  const f = fixture();
+  const owner = f.participant("owner", 1);
+  const streamId = f.start(owner);
+  const live = f.participant("live", 2);
+  const gone = f.participant("gone", 3);
+  f.handle(live, { type: "screenShareJoin", streamId });
+  f.handle(gone, { type: "screenShareJoin", streamId });
+
+  const before = f.messages
+    .filter(({ to, message }) => to === owner.id && message.type === "screenShareViewerCount")
+    .at(-1)?.message;
+  assert.ok(before?.type === "screenShareViewerCount");
+  assert.equal(before.viewerCount, 2);
+
+  // The entry disappears without passing through the coordinator's leave path.
+  f.entries.delete(gone.id);
+  const later = f.participant("later", 4);
+  f.handle(later, { type: "screenShareJoin", streamId });
+
+  const after = f.messages
+    .filter(({ to, message }) => to === owner.id && message.type === "screenShareViewerCount")
+    .at(-1)?.message;
+  assert.ok(after?.type === "screenShareViewerCount");
+  assert.equal(after.viewers?.length, 2, "only viewers that still exist are listed");
+  assert.equal(after.viewerCount, 2, "the announced count must match the listed viewers");
 });

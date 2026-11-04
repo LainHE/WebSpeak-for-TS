@@ -54,6 +54,18 @@
       @surface-change="skinRuntimePluginSurfaceActive = $event"
       @restore-skin="switchToBuiltIn"
     />
+    <VoiceConnectionStatus
+      v-if="voiceWorkspace.active.value && !skinPluginSurfaceActive && !skinRuntimePluginSurfaceActive && !favoriteServerDialogOpen && !serverPasswordDialog.open"
+      class="workspace-connection-status"
+      :connected="voiceState.connected"
+      :connecting="voiceConnectionBusy"
+      :nickname="nickname"
+      :error="voiceConnectionError"
+      :can-connect="canRequestVoiceConnection"
+      :t="t"
+      @update:nickname="nickname = $event"
+      @connect="requestVoiceConnection"
+    />
     <!-- Connection / welcome screen -->
     <section
       v-if="!showVoiceShell && !skinPluginSurfaceActive && !skinRuntimePluginSurfaceActive"
@@ -858,6 +870,7 @@
       <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.workspace.overlay"></div>
     </div>
 
+    <PluginPanel :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" />
     <IdentityImportDialog
       v-if="identityImportOpen"
       v-model="identityImportText"
@@ -945,12 +958,15 @@
     >
   </div>
   <SkinLoadRecoveryNotice :error="skinLoadError" :language="language" @use-built-in="switchToBuiltInAfterLoadError" />
+  <InstanceAuthorization :language="language" />
 </template>
 
 <script setup lang="ts">
 import { observeMobileViewport } from "../services/mobile-viewport.js";
 import { computed, h, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import Icon from "../components/Icon.vue";
+import VoiceConnectionStatus from "../components/web-client/VoiceConnectionStatus.vue";
+import { useVoiceWorkspace } from "../composables/useVoiceWorkspace.js";
 import SkinPluginOutlet from "../components/SkinPluginOutlet.js";
 import SkinPluginEditor from "../components/SkinPluginEditor.vue";
 import SkinRuntimePluginHost from "../components/SkinRuntimePluginHost.js";
@@ -958,6 +974,7 @@ import SkinLoadRecoveryNotice from "../components/SkinLoadRecoveryNotice.vue";
 import VoiceMemberCards from "../components/web-client/VoiceMemberCards.vue";
 import VoicePerformancePanel from "../components/web-client/VoicePerformancePanel.vue";
 import VoiceChannelTree from "../components/web-client/VoiceChannelTree.vue";
+import { channelDisplayName, getChannelSpacer } from "../../../src/shared/channel-spacer.js";
 import VoiceServerSwitcher from "../components/web-client/VoiceServerSwitcher.vue";
 import VoiceServerHeader from "../components/web-client/VoiceServerHeader.vue";
 import VoiceServerBanner from "../components/web-client/VoiceServerBanner.vue";
@@ -986,6 +1003,8 @@ import { useWebClientAudioControls } from "../composables/useWebClientAudioContr
 import { useWebClientChannels, type TreeChannel } from "../composables/useWebClientChannels.js";
 import { useWebClientConnection } from "../composables/useWebClientConnection.js";
 import { useWebClientMembers } from "../composables/useWebClientMembers.js";
+import PluginPanel from "../components/PluginPanel.vue";
+import InstanceAuthorization from '../components/InstanceAuthorization.vue';
 import { useVoiceWebSocket, type ChannelMember, type ChatMessage } from "../composables/useVoiceWebSocket.js";
 import { useWebClientScreenShare } from "../composables/useWebClientScreenShare.js";
 import { useWebClientPerformance } from "../composables/useWebClientPerformance.js";
@@ -1003,6 +1022,7 @@ import { applyTheme, getStoredTheme, type ThemeMode } from "../services/theme.js
 import { createScreenWakeLockController, getScreenWakeLockApi, type ScreenWakeLockController, type ScreenWakeLockSnapshot } from "../services/screen-wake-lock.js";
 import { createMobileAwayController, type MobileAwayController } from "../services/mobile-away.js";
 import { createSkinPluginQuickServerProjection, safeSkinServerDisplayName } from "../services/skin-plugin-context.js";
+import { resolveSkinMessages } from "../services/skin-content.js";
 import { loadSkinPluginAuthoringDocument } from "../services/skin-plugin-authoring.js";
 import type { SkinPluginDocument, SkinPluginWidgetOptions } from "../../../src/shared/skin-plugin.js";
 import { combineTeamSpeakTarget, DEFAULT_TEAM_SPEAK_PORT, isValidTeamSpeakPort, splitTeamSpeakTarget } from "../services/teamspeak-target.js";
@@ -1086,6 +1106,8 @@ const {
   leaveScreenShare,
   checkSupport,
   clearError,
+  pluginSession,
+  ws: pluginVoiceSocket,
   measureVoiceAudioStatus,
 } = useVoiceWebSocket();
 const performance = useWebClientPerformance(computed(() => voiceState.connected), measureVoiceAudioStatus);
@@ -1147,7 +1169,7 @@ watch(activeSkin, () => {
   skinPluginSurfaceActive.value = false;
   skinRuntimePluginSurfaceActive.value = false;
 }, { flush: "sync" });
-const skinMessageOverrides = computed(() => resolveSkinMessages(activeSkin.value, language.value));
+const skinMessageOverrides = computed(() => resolveSkinMessages(activeSkin.value?.contentData, language.value));
 const { t: translate, localizedMessage, localizedAudioNotice, visibleErrorCode } = useWebClientI18n(language);
 function t(key: string, variables: Record<string, string | number> = {}) {
   const template = skinMessageOverrides.value[key];
@@ -1164,6 +1186,7 @@ const {
 } = useWebClientIdentity({ identityMaterial, rememberIdentity, t, showToast });
 const {
   quickServers,
+  recentServers,
   isFavorite,
   loadSavedServers,
   recordCurrentServer,
@@ -1313,6 +1336,7 @@ const screenShareControls = useWebClientScreenShare({
   leaveScreenShare,
   nickname,
   avatarStyle,
+  memberAvatar: memberAvatarById,
   t,
 });
 const { settingsOpen: screenShareSettingsOpen, errorText: screenShareErrorText } = screenShareControls;
@@ -1421,7 +1445,20 @@ const {
   t,
 });
 
+const voiceWorkspace = useVoiceWorkspace({
+  enabled: computed(() => activeSkin.value?.workspace?.apiVersion === 1 && activeSkin.value.workspace.mode === "persistent"),
+  connected: computed(() => voiceState.connected),
+});
+const voiceConnectionBusy = computed(() => voiceState.connecting || voiceState.reconnecting || favoriteSwitchPending.value);
+const voiceConnectionError = computed(() => voiceState.error ? localizedMessage(voiceState.error) : favoriteSwitchError.value);
+const canRequestVoiceConnection = computed(() => canJoin.value && !serverConfigLoading.value && identityReady.value
+  && !voiceState.connected && !voiceConnectionBusy.value);
+function requestVoiceConnection(): void {
+  if (!canRequestVoiceConnection.value || favoriteServerDialogOpen.value || serverPasswordDialog.open) return;
+  beginFavoriteConnection();
+}
 const showVoiceShell = computed(() => Boolean(
+  voiceWorkspace.active.value ||
   voiceState.connected || voiceState.reconnecting || voiceState.reconnectFailed
   || favoriteSwitchPending.value || favoriteSwitchFailed.value,
 ));
@@ -1430,7 +1467,7 @@ const favoriteSwitchLabel = computed(() => quickServers.value.find((server) =>
 )?.label ?? currentServerTarget());
 
 function isQuickServerTarget(server: QuickServer): boolean {
-  return server.id === currentServerTarget().toLocaleLowerCase()
+  return server.id === currentServerTarget().toLowerCase()
     || quickServerTargetsEqual(server.address, currentServerTarget());
 }
 
@@ -1453,6 +1490,7 @@ const quickServersForDisplay = computed(() => quickServers.value.map((server) =>
 }));
 
 function connectQuickServer(server: QuickServer): void {
+  if (serverConfigLoading.value || !identityReady.value) return;
   if ((voiceState.connecting || voiceState.connected) && isQuickServerTarget(server)) return;
   if (accessMode.value !== "open") {
     showToast(t("serverSwitchRestricted"));
@@ -1481,8 +1519,11 @@ function beginFavoriteConnection(): void {
   favoriteSwitchPending.value = true;
   favoriteSwitchFailed.value = false;
   favoriteSwitchError.value = "";
+  if (!canJoin.value) {
+    failFavoriteConnection(t("quickConnectFailed"));
+    return;
+  }
   doConnect();
-  if (!voiceState.connecting && !voiceState.connected) failFavoriteConnection(t("quickConnectFailed"));
 }
 
 function failFavoriteConnection(message: string): void {
@@ -1512,12 +1553,12 @@ function openFavoriteServerDialog(): void {
     showToast(t("serverFeatureAdminDisabled"));
     return;
   }
-  if (!showVoiceShell.value || voiceState.connecting || favoriteDialogBusy.value) return;
+  if (!showVoiceShell.value || serverConfigLoading.value || !identityReady.value || voiceState.connecting || favoriteDialogBusy.value) return;
   favoriteServerDialogOpen.value = true;
 }
 
 async function submitFavoriteServerDraft(draft: FavoriteServerDraft): Promise<void> {
-  if (favoriteDialogBusy.value || voiceState.connecting || accessMode.value !== "open") return;
+  if (favoriteDialogBusy.value || serverConfigLoading.value || !identityReady.value || voiceState.connecting || accessMode.value !== "open") return;
   const port = draft.port || DEFAULT_TEAM_SPEAK_PORT;
   if (!draft.address || !draft.nickname || !isValidTeamSpeakPort(port)) {
     showToast(t("quickConnectFailed"));
@@ -1599,6 +1640,10 @@ const skinPluginMembers = computed(() => memberChannels.value.flatMap((item) => 
 })));
 
 const skinPluginContext = computed(() => ({
+  skin: {
+    locale: language.value,
+    messages: skinMessageOverrides.value,
+  },
   session: {
     status: {
       connected: voiceState.connected,
@@ -1611,9 +1656,14 @@ const skinPluginContext = computed(() => ({
     },
     channels: channelTree.value.map((item) => {
       const members = skinPluginMembers.value.filter((member) => member.channelId === item.id);
+      const spacer = getChannelSpacer(item);
       return {
         id: item.id,
         name: item.name,
+        displayName: channelDisplayName(item),
+        isSpacer: Boolean(spacer),
+        spacerAlignment: spacer?.alignment ?? "",
+        spacerStyle: spacer?.style ?? "",
         parentId: item.parentID,
         depth: item.depth,
         memberCount: item.members.length,
@@ -1726,7 +1776,8 @@ const skinPluginActions = {
     if (!Number.isFinite(volume)) return;
     setOutputVolume(Math.max(0, Math.min(1, volume)));
   },
-  "voice.disconnect": () => { if (voiceState.connected || voiceState.connecting) doDisconnect(); },
+  "voice.connect": () => requestVoiceConnection(),
+  "voice.disconnect": () => { if (voiceState.connected || voiceState.connecting || favoriteSwitchPending.value) leaveVoiceWorkspace(); },
   "voice.setAway": (args: Record<string, string | number | boolean>) => {
     if (!voiceState.connected || typeof args.away !== "boolean") return;
     const message = typeof args.message === "string" ? args.message.slice(0, 200) : "";
@@ -1992,6 +2043,16 @@ const skinPluginWidgets = {
     showScreenShare: options?.screenShare !== false,
     t,
   }),
+  "voice.connection-status": () => favoriteServerDialogOpen.value || serverPasswordDialog.open ? null : h(VoiceConnectionStatus, {
+    connected: voiceState.connected,
+    connecting: voiceConnectionBusy.value,
+    nickname: nickname.value,
+    "onUpdate:nickname": (value: string) => { if (!voiceConnectionBusy.value) nickname.value = value; },
+    error: voiceConnectionError.value,
+    canConnect: canRequestVoiceConnection.value,
+    t,
+    onConnect: requestVoiceConnection,
+  }),
   "voice.connection-controls": () => h("div", { class: "ws-plugin-connection-controls", role: "toolbar", "aria-label": t("desktopAudioControls") }, [
     h("button", { type: "button", "aria-label": t("copyInvite"), title: t("copyInvite"), onClick: doShare }, [h(Icon, { name: "share", size: 18 })]),
     ...(accessMode.value === "open" ? [h("button", {
@@ -2096,10 +2157,20 @@ onMounted(() => {
   // The selected skin is applied to this public root, never to the admin DOM.
   applyTheme(themeMode.value);
   browserError.value = checkSupport() ?? "";
-  void loadPublicConfig();
-  void initializeSkin();
-  void loadLocalPreferences().then((preferences) => {
+  void voiceWorkspace.restore(async () => {
+    const [, , , preferences] = await Promise.all([loadPublicConfig(), initializeSkin(), loadSavedServers(), loadLocalPreferences()]);
+    return { preferences, recent: [...recentServers.value] };
+  }, (snapshot) => {
+    const { preferences, recent } = snapshot;
     if (!localStorage.getItem("webspeak:language") && (preferences.language === "zh" || preferences.language === "en" || preferences.language === "de" || preferences.language === "ru" || preferences.language === "ja")) language.value = preferences.language;
+    if (!nickname.value.trim()) nickname.value = preferences.lastNickname || recent[0]?.nickname || "";
+    const hasInvite = ["invite", "server", "target", "tsHost", "tsPort", "channel"].some(key => query.has(key));
+    if (voiceWorkspace.active.value && !hasInvite && accessMode.value === "open"
+      && !voiceState.connected && !voiceState.connecting && !favoriteSwitchPending.value
+      && !favoriteServerDialogOpen.value && !serverPasswordDialog.open) {
+      const latest = recent[0];
+      if (latest) selectLocalServer(latest.address, latest.nickname, latest.lastChannelHint?.name);
+    }
   });
   void restoreIdentity(async () => {
     const stored = await loadStoredIdentity();
@@ -2107,7 +2178,6 @@ onMounted(() => {
   }).finally(() => {
     identityReady.value = true;
   });
-  void loadSavedServers();
   deviceChangeHandler = () => { void refreshAudioDevices().catch(() => undefined); };
   navigator.mediaDevices?.addEventListener("devicechange", deviceChangeHandler);
   viewportMediaQuery = window.matchMedia("(max-width: 740px)");
@@ -2155,6 +2225,7 @@ async function clearBrowserData(): Promise<void> {
   if (!window.confirm(t("clearLocalDataConfirm"))) return;
   resetIdentityOperations();
   publicSkin.cancel();
+  voiceWorkspace.reset();
   await clearStoredLocalData();
   for (const key of ["webspeak:nickname", "webspeak:language", "webspeak:theme", "webspeak:active-skin", "webspeak:skin-choice", "webspeak:input-device", "webspeak:output-device", "webspeak:remember-identity"]) localStorage.removeItem(key);
   await publicSkin.reset();
@@ -2188,6 +2259,10 @@ function avatarStyle(name: string, isSelf = false, avatar = "") {
     background: fallback || avatarColors[Math.abs(hash) % avatarColors.length],
     ...(avatar ? { backgroundImage: `url("${avatar}")`, backgroundPosition: "center", backgroundSize: "cover" } : {}),
   };
+}
+
+function memberAvatarById(clientId: number): string {
+  return members.find((candidate) => candidate.id === clientId)?.avatar ?? "";
 }
 
 function messageAvatar(message: ChatMessage): string {
@@ -2225,15 +2300,6 @@ function resolveSkinHomeCopy(skin: InstalledSkin | null, locale: Language): Skin
   return result;
 }
 
-function resolveSkinMessages(skin: InstalledSkin | null, locale: Language): Record<string, string> {
-  const content = skin?.contentData;
-  if (!content) return {};
-  const fullLocale = locale === "zh" ? "zh-CN" : locale === "en" ? "en-US" : locale === "de" ? "de-DE" : locale === "ru" ? "ru-RU" : "ja-JP";
-  const candidates = [...new Set([content.defaultLocale, locale, fullLocale])];
-  const result: Record<string, string> = {};
-  for (const candidate of candidates) Object.assign(result, content.locales[candidate]?.messages ?? {});
-  return result;
-}
 </script>
 
 <style scoped src="../styles/web-client.css"></style>

@@ -10,9 +10,9 @@ import { resolveVoiceMediaAddresses } from "./webrtc-config.js";
 import type { ServerEvent as SharedServerEvent } from "../shared/voice-models.js";
 import { WebSocketServer, WebSocket } from "ws";
 import type { IncomingMessage, Server } from "node:http";
-import { randomUUID } from "node:crypto";
-import { isIP } from "node:net";
-import { identityFromString } from "@echosixhiya/teamspeak-client";
+import { randomUUID, randomBytes } from "node:crypto";
+import { BlockList, isIP, SocketAddress } from "node:net";
+import { parseIdentity } from "@honeybbq/teamspeak/client";
 import { TSClient, type TSClientOptions } from "./ts-client.js";
 import type { Logger as LoggerType } from "../logger.js";
 import { clientConnectionFailureCode, describeTeamSpeakError, normalizeTeamSpeakError } from "../errors.js";
@@ -27,8 +27,20 @@ import type { AccelerationRelayOptions, ConfiguredAccelerationRelay } from "./ac
 import { normalizeScreenShareIceServers, parseScreenShareMessage, type ScreenShareIceServer } from "./screen-share.js";
 import { OpusEncoder } from "./opus-codec.js";
 import { avatarDataUrl } from "./directory-view.js";
+import type { PluginParticipant } from "../shared/plugins.js";
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_MISSED_HEARTBEATS = 2;
+const MAX_LOGGED_WEBSOCKET_CLOSE_REASON_LENGTH = 160;
+
+function sanitizeWebSocketCloseReason(reason: Buffer): string {
+  return reason.toString("utf8")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_LOGGED_WEBSOCKET_CLOSE_REASON_LENGTH);
+}
+
 function publicFailureDetail(error: ReturnType<typeof normalizeTeamSpeakError>): string | undefined {
   const serverMessage = error.diagnostics.serverMessage?.trim();
   const serverId = error.diagnostics.id?.trim();
@@ -38,11 +50,16 @@ function publicFailureDetail(error: ReturnType<typeof normalizeTeamSpeakError>):
 }
 
 export interface VoiceBridgeOptions {
+  pluginRuntimeEnabled?: boolean;
   joinTickets: JoinTicketStore;
   webRtc?: WebRtcAudioOptions | (() => WebRtcAudioOptions);
   screenShareIceServers?: ScreenShareIceServer[] | (() => ScreenShareIceServer[]);
   acceleration?: ConfiguredAccelerationRelay[] | (() => ConfiguredAccelerationRelay[]);
   accelerationName?: string | (() => string | undefined);
+  // Addresses whose forwarding headers may be believed. Unset means loopback
+  // only, which covers a reverse proxy on the same host (including the
+  // published host-network container).
+  trustedProxies?: readonly string[];
 }
 
 interface VoiceBridgeDependencies {
@@ -82,6 +99,8 @@ interface WebClientEntry extends SessionDirectoryState {
   eventLog: ServerEvent[];
   audioTransport: SessionAudioTransport | null;
   isAlive: boolean;
+  lastPongAt: number;
+  missedHeartbeats: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   audio: AudioFlowStats;
   webrtc: WebRtcAudioSession | null;
@@ -90,6 +109,7 @@ interface WebClientEntry extends SessionDirectoryState {
   lastAudioStatsProbeAt: number;
   connectionFailureCode?: string;
   screenPeerId: string;
+  pluginSession?: string;
 }
 
 export class VoiceBridge {
@@ -100,6 +120,7 @@ export class VoiceBridge {
   private wss: WebSocketServer | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private logger: LoggerType;
+  private readonly trustedProxies: BlockList;
 
   constructor(
     private options: VoiceBridgeOptions,
@@ -108,9 +129,26 @@ export class VoiceBridge {
     private readonly dependencies: VoiceBridgeDependencies = {},
   ) {
     this.logger = logger.child({ component: "voice-bridge" });
+    this.trustedProxies = createTrustedProxies(options.trustedProxies);
     this.screenShares = new ScreenShareCoordinator(this.entries, (entryId, message) => {
       const entry = this.entries.get(entryId);
-      if (entry?.ws.readyState === WebSocket.OPEN) entry.ws.send(JSON.stringify(message));
+      if (entry?.ws.readyState === WebSocket.OPEN) {
+        try {
+          entry.ws.send(JSON.stringify(message));
+          return true;
+        } catch (error: unknown) {
+          this.logger.warn({
+            entryId,
+            messageType: message.type,
+            errorName: error instanceof Error ? error.name : "unknown",
+          }, "Could not send screen-share message to browser");
+          return false;
+        }
+      }
+      if (message.type === "screenShareNativeViewerJoined" || (message.type === "screenShareSignal" && message.signal.kind !== "iceCandidate")) {
+        this.logger.info({ entryId, messageType: message.type, readyState: entry?.ws.readyState ?? null }, "Dropped screen-share message because browser WebSocket is unavailable");
+      }
+      return false;
     }, this.logger);
   }
 
@@ -135,11 +173,11 @@ export class VoiceBridge {
         ws.close(4006, "ACCELERATION_UNAVAILABLE");
         return;
       }
-      const clientIp = resolveClientIp(req);
+      const clientIp = resolveClientIp(req, this.trustedProxies);
       const webrtcPublicHost = resolveWebRtcPublicHost(req);
       let identity;
       try {
-        identity = connection.identity ? identityFromString(connection.identity) : undefined;
+        identity = connection.identity ? parseIdentity(connection.identity) : undefined;
       } catch {
         // Send a structured failure before the close so the browser can tell
         // an invalid remembered identity apart from a real connection failure.
@@ -213,6 +251,8 @@ export class VoiceBridge {
         whisperTargetIds: new Set(),
         whisperActive: false,
         isAlive: true,
+        lastPongAt: Date.now(),
+        missedHeartbeats: 0,
         reconnectTimer: null,
         audio: createAudioFlowStats(),
         webrtc: null,
@@ -229,6 +269,7 @@ export class VoiceBridge {
       try {
         entry.audioTransport = new SessionAudioTransport({
           audio: entry.audio, socket: ws, client: tsClient,
+          logger: this.logger.child({ component: "session-audio", entryId }),
           isCurrent: () => this.entries.get(entryId) === entry,
           isReady: () => tsReady && session.state === "connected",
           selfId: () => entry!.events?.selfId ?? 0,
@@ -245,6 +286,11 @@ export class VoiceBridge {
       let initialStateSent = false;
       let serverInfoGeneration = 0;
       let hasConnectedOnce = false;
+      // `connected` is only published once the directory sync has landed (see
+      // `sendInitialState`), so the session can already be past authentication
+      // while `hasConnectedOnce` is still false. A transport drop inside that
+      // gap must be handled rather than swallowed.
+      const isSettling = () => session.state === "authenticating" || session.state === "syncing";
       let reconnectStartedAt = 0;
       let reconnectAttempt = 0;
       const addServerEvent = (kind: ServerEvent["kind"], message: string) => {
@@ -276,6 +322,7 @@ export class VoiceBridge {
           }, "Web client connected to TeamSpeak");
         }
         session.transition("connected");
+        if (this.options.pluginRuntimeEnabled) entry!.pluginSession = randomBytes(32).toString("base64url");
         sendJson({
           type: "connected",
           tsClientId: events.selfId,
@@ -287,6 +334,7 @@ export class VoiceBridge {
           webRtcStunServer: this.getWebRtcOptions()?.stunServer ?? "",
           screenShareIceServers: this.getScreenShareIceServers(),
           accelerated: Boolean(entry!.acceleration),
+          ...(entry!.pluginSession ? { pluginSession: entry!.pluginSession } : {}),
           ...(entry!.rememberIdentity ? { identity: tsClient.getIdentityString() } : {}),
         });
         sendJson({ type: "channelList", channels: entry!.channelTree });
@@ -344,6 +392,28 @@ export class VoiceBridge {
         void this.teardown(entryId, "teamSpeak-connect-failed");
       };
 
+      const failConnect = (normalized: ReturnType<typeof normalizeTeamSpeakError>) => {
+        // A dead transport can report itself twice -- once as a `disconnected`
+        // event and once as a rejected `connect()`. Report and tear down once.
+        if (session.state === "failed" || session.state === "disconnecting" || session.state === "idle") return;
+        if (entry!.reconnectTimer) {
+          clearTimeout(entry!.reconnectTimer);
+          entry!.reconnectTimer = null;
+        }
+        try {
+          session.transition("failed");
+        } catch { /* teardown below remains authoritative */ }
+        const failureCode = clientConnectionFailureCode(normalized, serverPassword);
+        const failureDetail = publicFailureDetail(normalized);
+        entry!.connectionFailureCode = failureCode;
+        // Send the structured failure before closing. Some browsers and reverse
+        // proxies do not preserve a WebSocket close reason, which would
+        // otherwise collapse every failure into a generic message.
+        sendJson({ type: "connectionFailed", code: failureCode, ...(failureDetail ? { detail: failureDetail } : {}) });
+        if (ws.readyState === WebSocket.OPEN) ws.close(4003, failureCode);
+        void this.teardown(entryId, "teamSpeak-connect-failed");
+      };
+
       const scheduleReconnect = (normalized: ReturnType<typeof normalizeTeamSpeakError> | null) => {
         if (session.state === "disconnecting" || session.state === "idle" || session.state === "failed") return;
         if (!isRecoverable(normalized)) {
@@ -391,7 +461,6 @@ export class VoiceBridge {
         } catch (error: unknown) {
           const normalized = normalizeTeamSpeakError(error);
           const failureCode = clientConnectionFailureCode(normalized, serverPassword);
-          const failureDetail = publicFailureDetail(normalized);
           entry!.connectionFailureCode = failureCode;
           this.logger.warn({
             code: failureCode,
@@ -403,15 +472,7 @@ export class VoiceBridge {
             attempt: reconnectAttempt,
           }, "TS connect failed");
           if (!isReconnect) {
-            try {
-              if (session.state !== "disconnecting" && session.state !== "idle") session.transition("failed");
-            } catch { /* teardown below remains authoritative */ }
-            // Send the structured failure before closing. Some browsers and
-            // reverse proxies do not preserve a WebSocket close reason, which
-            // would otherwise collapse every failure into a generic message.
-            sendJson({ type: "connectionFailed", code: failureCode, ...(failureDetail ? { detail: failureDetail } : {}) });
-            if (ws.readyState === WebSocket.OPEN) ws.close(4003, failureCode);
-            void this.teardown(entryId, "teamSpeak-connect-failed");
+            failConnect(normalized);
             return;
           }
           if (isReconnect && isRecoverable(normalized)) {
@@ -434,9 +495,11 @@ export class VoiceBridge {
         sendJson, addEvent: addServerEvent, onDirectoryReady: sendInitialState,
         onClientLeave: id => {
           this.screenShares.onClientLeave(entry!, id);
-          entry!.webrtc?.setMemberVolume(id, 1);
+          entry!.webrtc?.removeClient(id);
         },
-        onClientMove: (id, channelId) => this.screenShares.onClientMove(entry!, id, channelId),
+        onClientMove: (id, channelId) => {
+          this.screenShares.onClientMove(entry!, id, channelId);
+        },
         onNotification: notification => this.screenShares.handleNotification(entry!, notification),
         onVoice: data => entry!.audioTransport?.receiveTeamSpeak(data),
         onAvatarError: (clientId, uid, error) => this.logger.debug({
@@ -445,7 +508,11 @@ export class VoiceBridge {
         onKick: kick => {
           // A transport drop may arrive first and already start recovery. A
           // subsequent kick is still terminal and must cancel that recovery.
-          if (!hasConnectedOnce) return;
+          // A kick that lands before the session ever settled in (during the
+          // first connect or a reconnect handshake) is terminal too: without
+          // this the client would sit on the connecting screen while the
+          // gateway kept the dead session alive.
+          if (!hasConnectedOnce && !isSettling()) return;
           resetDirectoryForReconnect();
           const failureCode = clientConnectionFailureCode(kick, serverPassword);
           const failureDetail = publicFailureDetail(kick);
@@ -455,17 +522,48 @@ export class VoiceBridge {
           void this.teardown(entryId, "teamSpeak-kicked");
         },
         onDisconnect: error => {
-          if (!hasConnectedOnce || session.state !== "connected") return;
+          const normalized = error ? normalizeTeamSpeakError(error) : null;
+          if (isSettling()) {
+            // `connected` was never published, so there is no live session to
+            // interrupt -- but staying in `syncing` would leave the client on
+            // the connecting screen with no recovery scheduled.
+            if (!hasConnectedOnce) {
+              this.logger.warn({
+                entryId,
+                normalizedCode: normalized?.code,
+                ...(normalized ? { failureDetail: describeTeamSpeakError(normalized) } : {}),
+              }, "TeamSpeak connection lost before the session became usable");
+              failConnect(normalized ?? normalizeTeamSpeakError(new Error("TeamSpeak connection lost during startup")));
+              return;
+            }
+            // A reconnect attempt dropped mid-handshake. Detach the dead
+            // transport and fall back into the recovery loop rather than
+            // stalling in `syncing`.
+            resetDirectoryForReconnect();
+            try {
+              session.transition("reconnecting");
+            } catch {
+              failReconnect(normalized ?? normalizeTeamSpeakError(new Error("TeamSpeak connection lost during reconnect")));
+              return;
+            }
+            scheduleReconnect(normalized);
+            return;
+          }
+          if (session.state !== "connected") return;
           this.screenShares.removePeer(entryId);
           resetDirectoryForReconnect();
-          const normalized = error ? normalizeTeamSpeakError(error) : null;
           sendJson({ type: "disconnected", recoverable: isRecoverable(normalized) });
           scheduleReconnect(normalized);
         },
       });
       entry.events = events;
 
-      ws.on("pong", () => { if (entry) entry.isAlive = true; });
+      ws.on("pong", () => {
+        if (!entry) return;
+        entry.isAlive = true;
+        entry.lastPongAt = Date.now();
+        entry.missedHeartbeats = 0;
+      });
       ws.on("message", (data: Buffer | string, isBinary: boolean) => {
         if (this.entries.get(entryId) !== entry) return;
         if (isBinary) {
@@ -517,8 +615,19 @@ export class VoiceBridge {
         void handleCommand(entry!, command, sendJson);
       });
 
-      ws.on("close", () => {
-        this.logger.info({ entryId }, "WebSocket closed");
+      ws.on("close", (code, reason) => {
+        const closedAt = Date.now();
+        this.logger.info({
+          entryId,
+          closeCode: code,
+          closeReason: sanitizeWebSocketCloseReason(reason),
+          abnormalClose: code === 1006,
+          ...(entry ? {
+            lastPongAt: new Date(entry.lastPongAt).toISOString(),
+            lastPongAgeMs: Math.max(0, closedAt - entry.lastPongAt),
+            missedHeartbeats: entry.missedHeartbeats,
+          } : {}),
+        }, "WebSocket closed");
         void this.teardown(entryId, "websocket-close");
       });
 
@@ -598,6 +707,21 @@ export class VoiceBridge {
       });
   }
 
+  resolvePluginParticipant(token: string): PluginParticipant | null {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return null;
+    for (const entry of this.entries.values()) {
+      if (entry.pluginSession !== token || entry.session.state !== "connected" || entry.ws.readyState !== WebSocket.OPEN) continue;
+      try {
+        const selfId = entry.tsClient.getClientId(), channelId = entry.tsClient.getChannelId().toString();
+        const uid = entry.members.get(selfId)?.uid;
+        const members = entry.channelTree.find(channel => channel.id === channelId)?.members ?? [];
+        return { id: entry.id, nickname: entry.nickname, ...(uid ? { uid } : {}), target: teamSpeakTargetKey(entry.target), channelId,
+          members: members.map(member => ({ id: member.id, nickname: member.nickname, ...(member.uid ? { uid: member.uid } : {}) })) };
+      } catch { return null; }
+    }
+    return null;
+  }
+
   async terminateSession(entryId: string): Promise<boolean> {
     if (!this.entries.has(entryId)) return false;
     await this.sessionManager.teardown(entryId, "admin-terminated");
@@ -641,6 +765,9 @@ export class VoiceBridge {
       target: formatTeamSpeakTarget(entry.target),
       ...(entry.accelerationRelay ? { relayName: entry.accelerationRelay.name, relayTarget: entry.accelerationRelay.target } : {}),
       reason,
+      lastPongAt: new Date(entry.lastPongAt).toISOString(),
+      lastPongAgeMs: Math.max(0, Date.now() - entry.lastPongAt),
+      missedHeartbeats: entry.missedHeartbeats,
       ...(entry.connectionFailureCode ? { failureCode: entry.connectionFailureCode } : {}),
       durationSeconds: Math.max(0, Math.floor((Date.now() - entry.session.createdAt) / 1000)),
       audio: { ...entry.audio },
@@ -649,19 +776,33 @@ export class VoiceBridge {
 
   private startHeartbeat(): void {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = setInterval(() => {
-      for (const entry of this.entries.values()) {
-        if (entry.ws.readyState !== WebSocket.OPEN) continue;
-        if (!entry.isAlive) {
+    this.heartbeatTimer = setInterval(() => this.checkHeartbeats(), HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimer.unref?.();
+  }
+
+  private checkHeartbeats(): void {
+    for (const entry of this.entries.values()) {
+      if (entry.ws.readyState !== WebSocket.OPEN) continue;
+      if (!entry.isAlive) {
+        entry.missedHeartbeats += 1;
+        const lastPongAgeMs = Math.max(0, Date.now() - entry.lastPongAt);
+        const timedOut = entry.missedHeartbeats >= MAX_MISSED_HEARTBEATS;
+        this.logger.warn({
+          entryId: entry.id,
+          missedHeartbeats: entry.missedHeartbeats,
+          maxMissedHeartbeats: MAX_MISSED_HEARTBEATS,
+          lastPongAt: new Date(entry.lastPongAt).toISOString(),
+          lastPongAgeMs,
+        }, timedOut ? "WebSocket heartbeat timed out" : "WebSocket heartbeat missed; retrying");
+        if (timedOut) {
           entry.ws.terminate();
           void this.teardown(entry.id, "heartbeat-timeout");
           continue;
         }
-        entry.isAlive = false;
-        entry.ws.ping();
       }
-    }, HEARTBEAT_INTERVAL_MS);
-    this.heartbeatTimer.unref?.();
+      entry.isAlive = false;
+      entry.ws.ping();
+    }
   }
 
   private resolveConnection(url: URL): JoinTicketPayload | null {
@@ -774,34 +915,99 @@ export class VoiceBridge {
   }
 }
 
-function resolveWebRtcPublicHost(request: IncomingMessage): string | undefined {
+export function resolveWebRtcPublicHost(request: IncomingMessage): string | undefined {
   const origin = firstHeader(request.headers.origin);
   const forwardedHost = firstHeader(request.headers["x-forwarded-host"]);
   const directHost = firstHeader(request.headers.host);
-  for (const candidate of [origin, forwardedHost, directHost]) {
+  // The page can be hosted on the ingress gateway while its voice socket is
+  // connected to a different relay node. ICE candidates must name the socket's
+  // gateway, not the page's Origin.
+  for (const candidate of [forwardedHost, directHost, origin]) {
     const host = normalizeWebRtcHost(candidate);
     if (host) return host;
   }
   return undefined;
 }
 
-function resolveClientIp(request: IncomingMessage): string {
-  const candidates = [
-    firstHeader(request.headers["x-forwarded-for"])?.split(",", 1)[0],
-    firstHeader(request.headers["x-real-ip"]),
-    request.socket.remoteAddress,
-  ];
-  for (const candidate of candidates) {
-    const normalized = normalizeClientIp(candidate);
-    if (normalized) return normalized;
+// A reverse proxy on the same host reaches us over loopback, which is also what
+// the published host-network container sees. Anything else has to be declared,
+// because whoever we believe can choose the address we record.
+const DEFAULT_TRUSTED_PROXIES = ["127.0.0.1", "::1"];
+
+/** Build the matcher that decides whether forwarding headers may be believed. */
+export function createTrustedProxies(entries: readonly string[] | undefined): BlockList {
+  const list = new BlockList();
+  const effective = entries?.length ? entries : DEFAULT_TRUSTED_PROXIES;
+  for (const entry of effective) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const separator = trimmed.indexOf("/");
+    const address = normalizeClientIp(separator === -1 ? trimmed : trimmed.slice(0, separator));
+    const family = address ? isIP(address) : 0;
+    if (!address || (family !== 4 && family !== 6)) {
+      throw new Error(`Invalid WEBSPEAK_TRUSTED_PROXIES entry: ${entry}`);
+    }
+    if (separator === -1) {
+      list.addAddress(address, family === 4 ? "ipv4" : "ipv6");
+      continue;
+    }
+    const prefixText = trimmed.slice(separator + 1);
+    const prefix = Number(prefixText);
+    if (!/^\d+$/.test(prefixText) || prefix > (family === 4 ? 32 : 128)) {
+      throw new Error(`Invalid WEBSPEAK_TRUSTED_PROXIES prefix: ${entry}`);
+    }
+    list.addSubnet(address, prefix, family === 4 ? "ipv4" : "ipv6");
   }
-  return "unknown";
+  return list;
+}
+
+function isTrustedProxy(address: string, trustedProxies: BlockList): boolean {
+  const family = isIP(address);
+  if (family !== 4 && family !== 6) return false;
+  return trustedProxies.check(address, family === 4 ? "ipv4" : "ipv6");
+}
+
+/**
+ * Address to record for a connection. Each proxy appends the peer it accepted,
+ * so the chain is read from the hop nearest to us towards the client, and the
+ * first address we do not trust is the client. Forwarding headers received
+ * directly from an untrusted peer are ignored entirely: that peer can write
+ * anything, and whatever we return is shown as the source in the admin
+ * connection log.
+ */
+export function resolveClientIp(request: IncomingMessage, trustedProxies: BlockList): string {
+  const direct = normalizeClientIp(request.socket.remoteAddress);
+  if (!direct || !isTrustedProxy(direct, trustedProxies)) return direct ?? "unknown";
+
+  const forwarded = firstHeader(request.headers["x-forwarded-for"]);
+  const hops: string[] = [];
+  if (forwarded) {
+    for (const candidate of forwarded.split(",")) {
+      const hop = normalizeClientIp(candidate);
+      if (hop) hops.push(hop);
+    }
+    hops.reverse();
+  }
+  for (const hop of hops) {
+    if (!isTrustedProxy(hop, trustedProxies)) return hop;
+  }
+  if (!hops.length) {
+    // A single-hop proxy may be configured to send only X-Real-IP.
+    const realIp = normalizeClientIp(firstHeader(request.headers["x-real-ip"]));
+    if (realIp && !isTrustedProxy(realIp, trustedProxies)) return realIp;
+  }
+  // Every address we can see belongs to a proxy we trust. Report the furthest
+  // one instead of inventing a client address that was never forwarded.
+  return hops.length ? hops[hops.length - 1]! : direct;
 }
 
 function normalizeClientIp(value: string | undefined): string | undefined {
   if (!value) return undefined;
   let trimmed = value.trim();
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) trimmed = trimmed.slice(1, -1);
+  const family = isIP(trimmed);
+  if (!family) return undefined;
+  if (family === 6) trimmed = new SocketAddress({ address: trimmed, family: "ipv6" }).address;
   if (trimmed.toLowerCase().startsWith("::ffff:")) {
     const mapped = trimmed.slice("::ffff:".length);
     if (isIP(mapped) === 4) trimmed = mapped;

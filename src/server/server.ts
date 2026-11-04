@@ -3,7 +3,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { VoiceBridge, type VoiceBridgeOptions } from "./voice-bridge.js";
+import { VoiceBridge, createTrustedProxies, resolveClientIp, type VoiceBridgeOptions } from "./voice-bridge.js";
 import type { Logger } from "../logger.js";
 import type { TeamSpeakTarget } from "../domain/teamspeak-target.js";
 import { formatTeamSpeakConnectionTarget, parseTeamSpeakConnectionTarget } from "../domain/teamspeak-connection-target.js";
@@ -12,11 +12,15 @@ import { createAdminRouter } from "../admin/admin-router.js";
 import type { AdminService } from "../admin/admin-service.js";
 import { AdminSessionStore } from "../admin/admin-session.js";
 import { isSafeOpenTargetForPrefill, resolveSafeOpenTarget, TeamSpeakTargetResolutionError } from "../security/open-target-policy.js";
-import { identityFromString } from "@echosixhiya/teamspeak-client";
+import { parseIdentity } from "@honeybbq/teamspeak/client";
 import { JoinRateLimiter } from "./join-rate-limit.js";
 import type { ConfiguredAccelerationRelay } from "./acceleration-relay.js";
+import { createVoiceGatewayAuthHeaders, type DelegatedVoiceSession } from "./voice-gateway-auth.js";
 import type { SkinRegistry } from "../admin/skin-registry.js";
 import { resolveVisitorTotal } from "./visitor-count.js";
+import type { PluginRegistry } from "../plugins/registry.js";
+import { PluginRuntime } from "../plugins/runtime.js";
+import { createPluginRuntimeRouter } from "../plugins/runtime-router.js";
 
 export interface WebServerOptions {
   port: number;
@@ -27,6 +31,8 @@ export interface WebServerOptions {
   voiceBridgeOptions: VoiceBridgeOptions;
   adminService: AdminService;
   skinRegistry?: SkinRegistry;
+  pluginRegistry?: PluginRegistry;
+  pluginRuntime?: { port?: number; host?: string; publicOrigin?: string; maxWorkers?: number };
   logger: Logger;
   nextVisitorNumber?: () => number;
   visitorCount?: () => number;
@@ -54,11 +60,17 @@ export function createWebServer(options: WebServerOptions): WebServer {
     server = createHttpServer(app);
   }
 
-  app.use(express.json({ limit: "100kb" }));
+  const json = express.json({ limit: "100kb" });
+  app.use((request, response, next) => request.path.startsWith("/api/admin/plugins") ? next() : json(request, response, next));
 
-  const voiceBridge = new VoiceBridge(options.voiceBridgeOptions, logger);
+  const voiceBridge = new VoiceBridge({ ...options.voiceBridgeOptions, pluginRuntimeEnabled: !!options.pluginRegistry }, logger);
+  const pluginRuntime = options.pluginRegistry ? new PluginRuntime({ registry: options.pluginRegistry, participant: token => voiceBridge.resolvePluginParticipant(token), logger,
+    ...options.pluginRuntime, ...(options.certDir ? { tls: { cert: readFileSync(path.join(options.certDir,"cert.pem")), key: readFileSync(path.join(options.certDir,"key.pem")) } } : {}) }) : undefined;
+  app.use("/api/plugins", createPluginRuntimeRouter(pluginRuntime));
   const adminSessions = new AdminSessionStore();
   const joinRateLimiter = new JoinRateLimiter();
+  const trustedProxies = createTrustedProxies(options.voiceBridgeOptions.trustedProxies);
+  const clientIp = (request: express.Request) => resolveClientIp(request, trustedProxies);
   const startedAt = Date.now();
 
   const healthHandler: express.RequestHandler = (_request, response) => {
@@ -159,7 +171,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
       response.status(503).json({ ok: false, code: "NOT_INITIALIZED" });
       return;
     }
-    if (!joinRateLimiter.allow(request.socket.remoteAddress ?? "unknown")) {
+    if (!joinRateLimiter.allow(clientIp(request))) {
       response.status(429).json({ ok: false, code: "RATE_LIMITED" });
       return;
     }
@@ -171,7 +183,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     let identity: string | undefined;
     if (requestedIdentity) {
       try {
-        identityFromString(requestedIdentity);
+        parseIdentity(requestedIdentity);
         identity = requestedIdentity;
       } catch {
         // A stale/corrupt local identity must not block a normal ephemeral join.
@@ -235,13 +247,29 @@ export function createWebServer(options: WebServerOptions): WebServer {
       serverPassword = consumedInvite.serverPassword;
     }
 
-    const ticket = options.voiceBridgeOptions.joinTickets.create({
+    const sessionPayload: DelegatedVoiceSession = {
       target,
       serverPassword,
       nickname,
       ...(channel ? { channel } : {}),
       ...(identity ? { identity, rememberIdentity: true } : body.rememberIdentity === true ? { rememberIdentity: true } : {}),
-      ...(accelerationRequested ? { accelerated: true, ...(requestedRelayId ? { accelerationRelayId: requestedRelayId } : {}) } : {}),
+    };
+    const selectedRelay = accelerationRequested
+      ? requestedRelayId ? acceleration.find((relay) => relay.id === requestedRelayId) : acceleration[0]
+      : undefined;
+    if (selectedRelay?.voiceEndpoint) {
+      try {
+        const ticket = await createRemoteVoiceTicket(selectedRelay, sessionPayload);
+        response.status(201).json({ ok: true, ticket, voiceEndpoint: selectedRelay.voiceEndpoint });
+        return;
+      } catch (error: unknown) {
+        logger.warn({ relayId: selectedRelay.id, err: error instanceof Error ? error.message : String(error) }, "Relay voice gateway ticket request failed; using legacy UDP acceleration");
+      }
+    }
+
+    const ticket = options.voiceBridgeOptions.joinTickets.create({
+      ...sessionPayload,
+      ...(accelerationRequested && selectedRelay ? { accelerated: true, accelerationRelayId: selectedRelay.id } : {}),
     });
     response.status(201).json({ ok: true, ticket });
   });
@@ -256,9 +284,12 @@ export function createWebServer(options: WebServerOptions): WebServer {
     getSessionSummaries: () => voiceBridge.getSessionSummaries(),
     terminateSession: (id) => voiceBridge.terminateSession(id),
     skinRegistry: options.skinRegistry,
+    pluginRegistry: options.pluginRegistry,
+    pluginRuntime,
     version: options.version,
     logFile: options.logFile,
     startedAt,
+    clientIp,
   }));
 
   // Serve static frontend
@@ -272,15 +303,18 @@ export function createWebServer(options: WebServerOptions): WebServer {
   voiceBridge.attach(server);
 
   return {
-    start(): Promise<void> {
-      return new Promise((resolve) => {
-        server.listen(options.port, () => {
-          logger.info({ port: options.port }, "Web server started");
-          resolve();
-        });
+    async start(): Promise<void> {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(options.port, () => { server.off("error", reject); logger.info({ port: options.port }, "Web server started"); resolve(); });
       });
+      if (pluginRuntime) {
+        try { await pluginRuntime.start(); }
+        catch { logger.warn({code:"PLUGIN_RUNTIME_UNAVAILABLE"},"Plugin application origin could not start; voice and administration remain available"); }
+      }
     },
     async stop(): Promise<void> {
+      await pluginRuntime?.close();
       await voiceBridge.shutdown();
       adminSessions.clear();
       return new Promise((resolve) => {
@@ -296,6 +330,26 @@ function resolveAccelerationOptions(
   const value = typeof configured === "function" ? configured() : configured;
   if (!value) return [];
   return Array.isArray(value) ? value : [value];
+}
+
+async function createRemoteVoiceTicket(relay: ConfiguredAccelerationRelay, payload: DelegatedVoiceSession): Promise<string> {
+  const endpoint = new URL("/api/relay/voice-ticket", relay.voiceEndpoint);
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...createVoiceGatewayAuthHeaders(relay.token, payload),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5_000),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new Error(`Relay voice gateway returned HTTP ${response.status}`);
+  const result: unknown = await response.json().catch(() => null);
+  if (!isRecord(result) || result.ok !== true || typeof result.ticket !== "string" || result.ticket.length < 16) {
+    throw new Error("Relay voice gateway returned an invalid ticket");
+  }
+  return result.ticket;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

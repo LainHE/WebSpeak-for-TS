@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createAccelerationRelayServer } from "./server/acceleration-relay.js";
 import { normalizeScreenShareIceServers, type ScreenShareIceServer } from "./server/screen-share.js";
 import { SkinRegistry } from "./admin/skin-registry.js";
+import { PluginRegistry } from "./plugins/registry.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -45,6 +46,8 @@ async function main() {
   await adminService.initialize();
   removeObsoleteBootstrapFile();
   const joinTickets = new JoinTicketStore();
+  const pluginRegistry = new PluginRegistry(path.join(DATA_DIR, "plugins"), masterSecret);
+  await pluginRegistry.initialize();
 
   logger.info({ dataDir: DATA_DIR }, "Starting WebSpeak server");
 
@@ -58,6 +61,7 @@ async function main() {
     certDir: hasCert ? CERT_DIR : undefined,
     voiceBridgeOptions: {
       joinTickets,
+      trustedProxies: readTrustedProxies(process.env.WEBSPEAK_TRUSTED_PROXIES),
       webRtc: () => adminService.getWebRtcAudioOptions(),
       screenShareIceServers: () => SCREEN_SHARE_ICE_SERVERS,
       // The public gateway only uses the relay configuration explicitly
@@ -69,6 +73,8 @@ async function main() {
     },
     adminService,
     skinRegistry: new SkinRegistry(path.join(DATA_DIR, "skins")),
+    pluginRegistry,
+    pluginRuntime: { port: parsePort(process.env.WEBSPEAK_PLUGIN_PORT, 3042), host: process.env.WEBSPEAK_PLUGIN_HOST?.trim() || "0.0.0.0", publicOrigin: process.env.WEBSPEAK_PLUGIN_PUBLIC_ORIGIN?.trim() },
     logger,
     nextVisitorNumber: () => database.nextVisitorNumber(),
     visitorCount: () => database.getVisitorCount(),
@@ -93,11 +99,52 @@ async function runRelayMode(): Promise<void> {
   const host = (process.env.WEBSPEAK_RELAY_HOST || process.env.WEBSPEAK_ACCELERATION_RELAY_HOST)?.trim() || "0.0.0.0";
   const port = parsePort(process.env.WEBSPEAK_RELAY_PORT || process.env.WEBSPEAK_ACCELERATION_RELAY_PORT, 39087);
   const allowPrivate = parseBoolean(process.env.WEBSPEAK_RELAY_ALLOW_PRIVATE || process.env.WEBSPEAK_ACCELERATION_RELAY_ALLOW_PRIVATE);
-  const server = await createAccelerationRelayServer({ host, port, token, allowPrivate });
-  console.log(`WebSpeak relay mode listening on ${server.host}:${server.port}`);
+  const voiceHost = process.env.WEBSPEAK_VOICE_GATEWAY_HOST?.trim() || "127.0.0.1";
+  const voicePort = parsePort(process.env.WEBSPEAK_VOICE_GATEWAY_PORT, 3041);
+  const webRtcUdpStart = parsePort(process.env.WEBSPEAK_RELAY_WEBRTC_UDP_START, 40000);
+  const webRtcUdpEnd = parsePort(process.env.WEBSPEAK_RELAY_WEBRTC_UDP_END, 40099);
+  if (webRtcUdpStart > webRtcUdpEnd) throw new Error("Invalid relay WebRTC UDP port range");
+  const [{ createLogger }, { createVoiceGatewayServer }] = await Promise.all([
+    import("./logger.js"),
+    import("./server/voice-gateway.js"),
+  ]);
+  const logger = createLogger(LOG_DIR);
+  const voiceGateway = createVoiceGatewayServer({
+    host: voiceHost,
+    port: voicePort,
+    sharedToken: token,
+    logger,
+    webRtc: {
+      enabled: process.env.WEBSPEAK_RELAY_WEBRTC_ENABLED === undefined
+        ? true
+        : parseBoolean(process.env.WEBSPEAK_RELAY_WEBRTC_ENABLED),
+      ...(process.env.WEBSPEAK_RELAY_WEBRTC_PUBLIC_HOST?.trim()
+        ? { publicHost: process.env.WEBSPEAK_RELAY_WEBRTC_PUBLIC_HOST.trim() }
+        : {}),
+      ipv6Enabled: parseBoolean(process.env.WEBSPEAK_RELAY_WEBRTC_IPV6_ENABLED),
+      ...(process.env.WEBSPEAK_RELAY_WEBRTC_STUN_SERVER?.trim()
+        ? { stunServer: process.env.WEBSPEAK_RELAY_WEBRTC_STUN_SERVER.trim() }
+        : {}),
+      udpPortRange: [webRtcUdpStart, webRtcUdpEnd] as [number, number],
+    },
+    screenShareIceServers: SCREEN_SHARE_ICE_SERVERS,
+    trustedProxies: readTrustedProxies(process.env.WEBSPEAK_TRUSTED_PROXIES),
+  });
+  const voiceAddress = await voiceGateway.start();
+  let relay: Awaited<ReturnType<typeof createAccelerationRelayServer>>;
+  try {
+    relay = await createAccelerationRelayServer({ host, port, token, allowPrivate });
+  } catch (error) {
+    await voiceGateway.stop();
+    throw error;
+  }
+  console.log(`WebSpeak relay mode listening on ${relay.host}:${relay.port}; voice gateway on ${voiceAddress.host}:${voiceAddress.port}`);
+  let stopping = false;
   const shutdown = (): void => {
-    server.close();
-    process.exit(0);
+    if (stopping) return;
+    stopping = true;
+    relay.close();
+    void voiceGateway.stop().finally(() => process.exit(0));
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
@@ -128,6 +175,11 @@ function parsePort(value: string | undefined, fallback: number): number {
 
 function parseBoolean(value: string | undefined): boolean {
   return value === "1" || value?.toLowerCase() === "true";
+}
+
+function readTrustedProxies(value: string | undefined): string[] | undefined {
+  const entries = value?.split(/[\s,]+/).filter(Boolean) ?? [];
+  return entries.length ? entries : undefined;
 }
 
 function readScreenShareIceServers(value: string | undefined): ScreenShareIceServer[] {
