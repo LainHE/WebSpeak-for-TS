@@ -259,15 +259,16 @@
         data-ws-part="home.footer"
       >
         <div class="ws-skin-mount-slot" data-ws-skin-mount="home.footer.before"></div>
-        <span>WebSpeak</span><span class="footer-separator">·</span
-        ><span>{{ t("teamSpeakClient") }}</span
+        <span data-ws-part="home.footer.decoration">WebSpeak</span><span class="footer-separator" data-ws-part="home.footer.decoration">·</span
+        ><span data-ws-part="home.footer.decoration">{{ t("teamSpeakClient") }}</span
         ><span class="footer-spacer"></span
         ><button
           type="button"
           class="clear-local-button"
+          data-ws-part="home.footer.clear"
           @click="clearBrowserData"
           >{{ t("clearLocalData") }}</button
-        ><span class="footer-separator">·</span><span>{{ t("browserSupport") }}</span>
+        ><span class="footer-separator" data-ws-part="home.footer.decoration">·</span><span data-ws-part="home.footer.decoration">{{ t("browserSupport") }}</span>
       </footer>
 
       <!-- QQ community modal -->
@@ -469,6 +470,7 @@
               :screen-share-web-rtc-stats="screenShareWebRtcStats"
               :t="t"
             />
+            <div id="webspeak-plugin-toolbar" ref="pluginToolbarTarget" class="webspeak-plugin-toolbar-host" data-ws-part="voice.plugin-toolbar"></div>
             <button
               class="header-action"
               :title="t('copyInvite')"
@@ -514,9 +516,10 @@
               class="workspace-skin-switcher"
               :menu-label="t('skinSelector')"
               :options="skinOptions"
+              :plugin-library-available="voiceState.connected && Boolean(pluginSession)"
               @change="onSkinChange"
             />
-            <LanguageSwitcher
+            <LanguageSwitcher skin-icon
               v-model="language"
               class="workspace-language"
               :menu-label="t('languageMenu')"
@@ -592,6 +595,17 @@
             ><span>{{
               localizedAudioNotice(voiceState.audioNoticeCode, voiceState.audioNotice)
             }}</span></div
+          ><div
+            v-if="voiceState.audioNoticeCode === 'WEBRTC_FAILED'"
+            class="reconnect-actions"
+            ><button
+              type="button"
+              class="secondary-button"
+              data-action="reconnect-webrtc"
+              :disabled="voiceState.webrtcReconnecting"
+              @click="reconnectWebRtc"
+              >{{ voiceState.webrtcReconnecting ? t("reconnectingWebRtc") : t("reconnectWebRtc") }}</button
+            ></div
           ></div
         >
         <div
@@ -796,13 +810,14 @@
           class="mobile-skin-switcher"
           :menu-label="t('skinSelector')"
           :options="skinOptions"
+          :plugin-library-available="voiceState.connected && Boolean(pluginSession)"
           @change="onSkinChange"
         />
         <div class="language-menu-row"
           ><Icon
             name="globe"
             :size="18" /><span>{{ t("languageMenu") }}</span
-          ><LanguageSwitcher
+          ><LanguageSwitcher skin-icon
             v-model="language"
             :menu-label="t('languageMenu')"
             @change="persistLanguage"
@@ -870,7 +885,8 @@
       <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.workspace.overlay"></div>
     </div>
 
-    <PluginPanel :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" />
+    <PluginPanel :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" :toolbar-target="skinPluginToolbar?.element ?? pluginToolbarTarget" :presentation="skinPluginToolbar?.presentation ?? (OFFICIAL_SKIN_IDS.has(activeSkinId) ? 'drawer-below' : 'dialog')" />
+    <HostChrome :language="language" :connected="voiceState.connected" :plugin-library-available="voiceState.connected && Boolean(pluginSession)" />
     <IdentityImportDialog
       v-if="identityImportOpen"
       v-model="identityImportText"
@@ -900,6 +916,8 @@
       @private-chat="openPrivateChat"
       @volume-input="onVolInput"
     />
+
+    <WorkspaceInviteDialog v-if="inviteDialogOpen && voiceState.connected" :t="t" :create="createInvite" @close="inviteDialogOpen = false" />
 
     <!-- Protected channel password modal -->
     <ChannelPasswordDialog
@@ -963,7 +981,7 @@
 
 <script setup lang="ts">
 import { observeMobileViewport } from "../services/mobile-viewport.js";
-import { computed, h, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
+import { computed, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from "vue";
 import Icon from "../components/Icon.vue";
 import VoiceConnectionStatus from "../components/web-client/VoiceConnectionStatus.vue";
 import { useVoiceWorkspace } from "../composables/useVoiceWorkspace.js";
@@ -1004,7 +1022,10 @@ import { useWebClientChannels, type TreeChannel } from "../composables/useWebCli
 import { useWebClientConnection } from "../composables/useWebClientConnection.js";
 import { useWebClientMembers } from "../composables/useWebClientMembers.js";
 import PluginPanel from "../components/PluginPanel.vue";
+import { OFFICIAL_SKIN_IDS } from "../services/instance-authorization.js";
+import HostChrome from "../components/HostChrome.vue";
 import InstanceAuthorization from '../components/InstanceAuthorization.vue';
+import WorkspaceInviteDialog from "../components/web-client/WorkspaceInviteDialog.vue";
 import { useVoiceWebSocket, type ChannelMember, type ChatMessage } from "../composables/useVoiceWebSocket.js";
 import { useWebClientScreenShare } from "../composables/useWebClientScreenShare.js";
 import { useWebClientPerformance } from "../composables/useWebClientPerformance.js";
@@ -1039,6 +1060,7 @@ const {
   pokeNotifications,
   microphoneMuted,
   noiseSuppressionEnabled,
+  noiseSuppressionLevel,
   inputVolume,
   outputVolume,
   outputMuted,
@@ -1061,7 +1083,7 @@ const {
   whisperActive,
   setVolume,
   setInputVolume,
-  setNoiseSuppressionEnabled,
+  setNoiseSuppressionLevel,
   setOutputVolume,
   toggleOutputMute,
   setVoxThreshold,
@@ -1075,6 +1097,7 @@ const {
   playNotification,
   connect,
   reconnectNow,
+  reconnectWebRtc,
   disconnect,
   switchChannel,
   moveClient,
@@ -1108,9 +1131,11 @@ const {
   clearError,
   pluginSession,
   ws: pluginVoiceSocket,
+  createInvite,
   measureVoiceAudioStatus,
+  sessionTrace,
 } = useVoiceWebSocket();
-const performance = useWebClientPerformance(computed(() => voiceState.connected), measureVoiceAudioStatus);
+const performance = useWebClientPerformance(computed(() => voiceState.connected), measureVoiceAudioStatus, sessionTrace);
 const { panelOpen: performancePanelOpen } = performance;
 
 const query = new URLSearchParams(location.search);
@@ -1163,6 +1188,8 @@ const skinPluginDocument = computed<SkinPluginDocument>(() => {
   if (!skin) return emptySkinPluginDocument;
   return loadSkinPluginAuthoringDocument(skin.id, skin.version) ?? skin.pluginData ?? emptySkinPluginDocument;
 });
+const pluginToolbarTarget = ref<HTMLElement | null>(null);
+const skinPluginToolbar = shallowRef<{ element: HTMLElement; presentation: NonNullable<SkinPluginWidgetOptions["pluginPresentation"]> } | null>(null);
 const skinPluginSurfaceActive = ref(false);
 const skinRuntimePluginSurfaceActive = ref(false);
 watch(activeSkin, () => {
@@ -1252,7 +1279,7 @@ const skinHomeFeatures = computed(() => {
 const audioControls = useWebClientAudioControls({
   settingsOpen,
   microphoneMuted,
-  noiseSuppressionEnabled,
+  noiseSuppressionLevel,
   inputVolume,
   voxThreshold,
   notificationVolume,
@@ -1263,7 +1290,7 @@ const audioControls = useWebClientAudioControls({
   whisperTargetIds,
   prepareInputDevices,
   setInputVolume,
-  setNoiseSuppressionEnabled,
+  setNoiseSuppressionLevel,
   setOutputVolume,
   setVoxThreshold,
   setNotificationVolume,
@@ -1287,7 +1314,7 @@ function reconnectMobile(): void {
   reconnectNow();
 }
 const { toggleMicrophone, stopWhisperTalk } = audioControls;
-const audioDockState = { microphoneMuted, inputVolume, outputVolume, outputMuted, noiseSuppressionEnabled, accompanimentActive };
+const audioDockState = { microphoneMuted, inputVolume, outputVolume, outputMuted, noiseSuppressionLevel, accompanimentActive };
 const audioSettingsState = {
   inputDevices,
   outputDevices,
@@ -1297,7 +1324,7 @@ const audioSettingsState = {
   audioPermission,
   audioContextState,
   microphoneMuted,
-  noiseSuppressionEnabled,
+  noiseSuppressionLevel,
   inputVolume,
   outputVolume,
   voxThreshold,
@@ -1819,11 +1846,11 @@ const skinPluginWidgets = {
     h("h2", { "data-ws-part": "home.server-announcement.title" }, t("serverAnnouncement")),
     h("p", { "data-ws-part": "home.server-announcement.body" }, localizedWelcomeText.value),
   ]),
-  "home.social-links": () => h("nav", {
+  "home.social-links": (options?: SkinPluginWidgetOptions) => h("nav", {
     "data-ws-part": "home.social-links",
     "aria-label": t("communityLinks"),
   }, [
-    h("a", {
+    ...(options?.communityLinks === false ? [] : [h("a", {
       href: githubRepositoryUrl,
       target: "_blank",
       rel: "noreferrer",
@@ -1836,7 +1863,7 @@ const skinPluginWidgets = {
       rel: "noreferrer",
       title: t("qqGroup"),
       "aria-label": t("qqGroup"),
-    }, [h(Icon, { name: "qq", size: 20 })]),
+    }, [h(Icon, { name: "qq", size: 20 })])]),
     h("a", {
       href: "/admin",
       title: t("adminConsole"),
@@ -1911,10 +1938,29 @@ const skinPluginWidgets = {
     onChange: onSkinChange,
   }),
   "app.language-switcher": () => h(LanguageSwitcher, {
+    skinIcon: true,
     modelValue: language.value,
     "onUpdate:modelValue": (value: Language) => { language.value = value; },
     menuLabel: t("languageMenu"),
     onChange: persistLanguage,
+  }),
+  "voice.plugin-launcher": (options?: SkinPluginWidgetOptions) => h("div", {
+    ref: (element) => {
+      if (element instanceof HTMLElement) {
+        const presentation = options?.pluginPresentation ?? "dialog";
+        if (skinPluginToolbar.value?.element !== element || skinPluginToolbar.value.presentation !== presentation) {
+          skinPluginToolbar.value = { element, presentation };
+        }
+      } else if (skinPluginToolbar.value && !skinPluginToolbar.value.element.isConnected) {
+        skinPluginToolbar.value = null;
+      } else if (skinPluginToolbar.value) {
+        const previous = skinPluginToolbar.value.element;
+        void nextTick(() => {
+          if (skinPluginToolbar.value?.element === previous && !previous.isConnected) skinPluginToolbar.value = null;
+        });
+      }
+    },
+    class: "webspeak-plugin-toolbar-skin-slot",
   }),
   "voice.channel-panel": () => h(ChannelMemberPanel, {
     query: memberQuery.value,
@@ -2209,16 +2255,10 @@ function channelLabel(item: TreeChannel) {
   return `${"　".repeat(item.depth)}${item.name}`;
 }
 
+const inviteDialogOpen = ref(false);
+watch(() => voiceState.connected, connected => { if (!connected) inviteDialogOpen.value = false; });
 function doShare() {
-  const invite = new URL(location.href);
-  invite.searchParams.delete("token");
-  invite.searchParams.delete("target");
-  invite.searchParams.delete("tsHost");
-  invite.searchParams.delete("tsPort");
-  invite.searchParams.delete("server");
-  if (accessMode.value === "open" && serverHost.value.trim()) invite.searchParams.set("server", currentServerTarget());
-  if (channel.value) invite.searchParams.set("channel", channel.value);
-  navigator.clipboard?.writeText(invite.toString()).then(() => showToast(t("copiedToast")), () => showToast(t("copyFailedToast")));
+  if (voiceState.connected) inviteDialogOpen.value = true;
 }
 
 async function clearBrowserData(): Promise<void> {

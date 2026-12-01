@@ -13,7 +13,7 @@
 
 WebSpeak 是可自行部署的 TeamSpeak 3 / TeamSpeak 6 网页客户端与语音网关。用户通过浏览器加入语音、聊天和屏幕共享；部署者通过管理员控制台管理目标服务器、访问策略和数据。
 
-稳定版：[v0.3.0 更新日志](#latest-release-notes) · [下载发布包](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/latest)。包含功能插件 API v2、悬浮应用界面和实例统一授权。
+稳定版：[v0.3.3 更新日志](#latest-release-notes) · [下载发布包](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/latest) · 控制台一键更新、升级恢复与皮肤兼容性改进。
 
 
 
@@ -75,6 +75,23 @@ WebSpeak 是可自行部署的 TeamSpeak 3 / TeamSpeak 6 网页客户端与语�
 
 </details>
 
+<details>
+<summary>展开日间、夜间、ILLUSIA、KAAK 与 Discord Voice 皮肤预览</summary>
+
+以下截图拍摄于已连接的 TeamSpeak 语音房间。
+
+| 日间 | 夜间 |
+| --- | --- |
+| ![日间皮肤](./screenshots/skin-day.png) | ![夜间皮肤](./screenshots/skin-night.png) |
+
+| ILLUSIA | KAAK |
+| --- | --- |
+| ![ILLUSIA 皮肤](./screenshots/skin-illusia.png) | ![KAAK 皮肤](./screenshots/skin-kaak.png) |
+
+![Discord Voice 社区皮肤](./screenshots/skin-discord.png)
+
+</details>
+
 <a id="deployment"></a>
 
 ## 部署与首次配置
@@ -103,7 +120,7 @@ docker compose ps
 docker compose logs -f webspeak
 ```
 
-升级：
+升级在宿主机执行。管理控制台在 Docker 部署中只能检查新版本，不能从容器内部替换镜像：
 
 ```bash
 git pull --ff-only
@@ -111,11 +128,15 @@ docker compose pull
 docker compose up -d
 ```
 
-不要执行 `docker compose down -v`，否则会删除数据库和管理员设置。
+不要执行 `docker compose down -v`，否则会删除 `webspeak-data` volume，包括数据库和管理员设置。
 
 ### 发布包
 
 从 [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/latest) 下载与系统和架构匹配的 `windows-x64.zip`、`linux-x64.tar.gz` 或 `linux-arm64.tar.gz`，解压后运行对应启动脚本。发布包自带 Node.js 运行时和生产依赖。Docker 镜像支持 amd64/arm64。
+
+Linux x64 发布包（已按官方 `build-release.yml` 产物形态验证）可以在管理控制台直接升级：控制台只读取官方 GitHub Releases，缺少匹配的 `SHA256SUMS.txt` 条目时拒绝安装，校验通过后仅替换程序代码并重启进程。`SHA256SUMS.txt` 只是 SHA-256 校验和，不是数字签名。`data/`、`config.json`、`certs/`、已安装的皮肤和插件都会保留。开始前建议先导出备份。Windows 发布包可以检查版本，但控制台应用更新尚未经真实 Windows 环境验证，因此已禁用，请下载新包后手动替换。Linux arm64 发布包可以检查版本，但由于原地替换尚未在真实 arm64 硬件验证，控制台应用已禁用；请下载新版发布包后手动替换。Docker 和源码运行不能在控制台应用更新。
+
+控制台安装仅限前台运行的 Linux x64 发布包。通过 systemd、PM2 或 Supervisor 托管的实例仍可检查版本和查看发行说明，但不能在控制台直接安装。请停止服务，替换新发布包中的程序文件后再启动，并保留 `data/`、`config.json` 和 `certs/`。升级助手即使以独立子进程启动，也仍受服务管理器控制。
 
 Release 同时提供 Android `arm64-v8a`、`armeabi-v7a` 和 `x86_64` APK。它们使用 debug 签名，可手动侧载测试；不是 Google Play 发布包，Android 真机语音仍需验收。
 
@@ -133,6 +154,8 @@ npm start
 ```
 
 构建 `@discordjs/opus` 需要 Python、Make 和 C/C++ 编译工具。
+
+源码运行时，管理控制台可以检查新的正式版本，但目录中没有捆绑的 Node.js 运行时，因此不能一键应用更新。请查看发行说明后拉取源码并重新构建；控制台不会下载或替换源码目录中的文件。
 
 ### 首次配置
 
@@ -191,11 +214,13 @@ WebRTC 启用后端口范围会锁定。要修改端口，先关闭 WebRTC 并�
 
 在管理后台的 WebRTC 高级参数中可设置：
 
-- **公网媒体地址**：WebSpeak 网关可被 UDP 访问的 IP 或域名，不含协议、路径或端口。优先于网页入口推断；留空时按 `Origin`、`X-Forwarded-Host`、`Host` 推断。域名会解析为 IP 候选。反代域名不一定是媒体地址。
+- **公网媒体地址**：WebSpeak 网关可被 UDP 直达的 IP 或域名，不含协议、路径或端口。有公网 IP 时优先填它；Cloudflare Tunnel/纯 TCP 入口不要填 CF 代理域名。优先于网页入口推断；留空时按 `Origin`、`X-Forwarded-Host`、`Host` 推断，但 Cloudflare 请求不会再拿 CF 边缘 Host 当媒体地址。域名会解析为 IP 候选。
 - **启用 IPv6 候选**：默认关闭；开启后保留 IPv4，同时收集 IPv6。需确保 IPv6 路由及 UDP 防火墙放行。
 - **语音 STUN 服务**：可设置 `stun:turn.teamspeak.com:3478`，浏览器和网关使用同一服务发现公网映射。留空保留旧行为：werift 网关仍使用库内置 STUN，浏览器不配置 STUN。当前字段仅支持可通过 IPv4 访问的 UDP STUN 域名或 IPv4 地址，不接受 IPv6 字面量、TURN 或凭据；IPv6 媒体候选独立于 STUN 开关。
 
-保存后重新连接。网页和 WebSocket 经反代可达，不代表媒体 UDP 可达；STUN 仅发现地址，不中继音频，也不保证穿透所有 NAT。只有 TCP 隧道而无可用 UDP/IPv6 路径时，仍会回退兼容传输。应开放配置的整个 UDP 端口范围；静态端口转发需保持相同端口映射。
+保存后重新连接。网页和 WebSocket 经反代可达，不代表媒体 UDP 可达；STUN 仅发现地址，不中继音频，也不保证穿透所有 NAT。应开放配置的整个 UDP 端口范围；静态端口转发需保持相同端口映射。
+
+手机流量或 UDP 被拦时，可配置外部 TURN 作为可选后备：在管理台“服务器 → 语音”填写 TURN REST URL、共享密钥和有效期，或使用 `WEBSPEAK_TURN_REST_URLS`、`WEBSPEAK_TURN_REST_SECRET` 环境变量。控制台保存的配置优先，且不需要重启网关，对新连接生效。默认保持 `WEBSPEAK_VOICE_ICE_TRANSPORT_POLICY=all`，先试直连；只有确认 UDP 完全不可用时才用 `relay`。`WEBSPEAK_VOICE_PROFILE` 默认 `auto`：只有经过可信 Cloudflare 代理的请求才启用自适应 buffer，直连及其他请求继续使用旧 80ms/裸 PCM 行为；本机 Tunnel 连接默认可信，cloudflared 从其他地址连接时需配置 `WEBSPEAK_TRUSTED_PROXIES`。需要直连也启用时显式设 `adaptive`，也可在控制台“语音模式”覆盖。WebSocket Opus 默认关闭，可在“服务器 → 语音”或通过 `WEBSPEAK_VOICE_OPUS_WS=1` 启用，并需使用 `adaptive`。直连 UDP 与 TURN 都无法提供媒体路径时，会话报告 `NO_MEDIA_PATH` 并使用兼容传输。完整部署、验收和回滚见 [`CLOUDFLARE_TUNNEL_VOICE.md`](CLOUDFLARE_TUNNEL_VOICE.md)，模板见 `deploy/coturn/` 和 `deploy/cloudflared/`。
 
 ### 屏幕共享的 ICE 候选
 
@@ -306,7 +331,7 @@ relay.example.com {
 
 皮肤包负责外观、布局及其附属小组件。管理员可安装、启用和设置默认皮肤；开发时遵循公开接口，无需修改 WebSpeak 源码。
 
-[开发指南](./SKIN_DEVELOPMENT.md) · [Agent Skill](../.agents/skills/webspeak-skin-development/SKILL.md) · [皮肤索引仓库](https://github.com/Huddle-Up-Forge/webspeak-skins) · [Discord Voice 示例](https://github.com/Huddle-Up-Forge/webspeak-skin-discord-voice)
+[开发指南](./SKIN_DEVELOPMENT.md) · [Agent Skill](../.agents/skills/webspeak-skin-development/SKILL.md) · [皮肤索引仓库](https://github.com/Huddle-Up-Forge/webspeak-skins) · [Discord Voice 示例](https://github.com/Huddle-Up-Forge/webspeak-skin-discord-voice) · [宿主顶栏 toolbar 示例](./examples/HOST-CHROME-TOOLBAR.md)
 
 ### 功能插件 `.wplugin`
 
@@ -344,6 +369,38 @@ relay.example.com {
 ## 更新日志
 
 <a id="latest-release-notes"></a>
+
+### [v0.3.3](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.3) · 2026-11-26
+
+**本次重点：管理员控制台新增正式版本检查与一键更新。**
+
+- 管理员可检查官方 GitHub Releases，选择版本并确认安装；下载包必须通过 SHA-256 校验。首期自动安装支持前台运行的 Linux x64 官方发布包。Windows、Linux arm64、Docker、源码，以及 systemd、PM2、Supervisor 托管实例均保留版本检查和发行说明入口，安装仍按各部署方式手动完成。
+- 更新仅替换程序文件，保留 `data/`、`config.json`、`certs/` 及已安装的皮肤和插件。安装会重启进程，语音会话和管理页面会短暂断开。SHA256SUMS.txt 是完整性校验和，不是数字签名。
+- 加固升级健康检查、失败回滚和断电/进程中断后的启动恢复；恢复流程与更新进程共享锁，防止正常更新被重复启动误回滚。下载超限、写盘失败或取消时会中止请求、释放响应流，并清理并行下载。
+- 皮肤可通过声明的布局槽位和受保护样式变量调整恢复入口与宿主控件的外观；不可读或不可用时回退到默认布局和样式。改进浮动入口的遮挡避让、提示消息穿透判断、皮肤延迟加载和动画兼容性，保留恢复快捷键。
+- 纳入 #60、#61、#62 及后续维护修复，更新皮肤开发文档和示例。感谢 OddTurtleHead 的贡献。
+
+**升级说明：** v0.3.2 及更早版本请先手动升级到 v0.3.3；之后可在支持的部署中使用控制台安装后续正式版。升级前请备份数据。Docker 使用 `docker compose pull && docker compose up -d` 并保留数据卷；服务托管实例请停止服务、替换程序文件后再启动。
+
+验证：1102 项自动化测试通过，前后端构建及 Docker 启动健康检查通过。
+
+### [v0.3.2](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.2) · 2026-11-14
+
+<a id="live-update-2026-11-13"></a>
+
+- 第三方皮肤可以为宿主装饰添加样式。恢复入口和授权弹窗由宿主管理，应用皮肤后仍能切回内置皮肤。感谢 ph1gros 对 TS3 版本识别及兼容性文档的贡献（#46），以及 OddTurtleHead 对宿主装饰和皮肤恢复的贡献（#57）。
+- 日间、夜间和 ILLUSIA 的应用库在顶部工具栏展开。KAAK 3.1.134 将应用库放入最左侧图标栏，按钮与相邻控件对齐。固定应用排在列表前面。
+- 插件后台提供字段编辑器，以及 P2P 文件传输、视频同看和 TSMusicBot 的配置表单。插件页面可以打开对应仓库。
+- 皮肤和插件商店允许目录与包内的展示信息有所不同，继续校验 SHA-256、包格式和影响安装或运行的字段。
+- 更新皮肤及插件开发指南和 Agent Skill，说明入口布局、配置字段和公网插件所需的独立 HTTPS 地址。
+
+### [v0.3.1](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.1) · 2026-11-13
+
+- 修复 WebSocket 播放丢失 Opus 声道信息、固定按 20 毫秒处理音频包的问题，并保留 WebRTC 下行混音的立体声。关联 #54。
+- 新增关闭、标准和强三档降噪。强档在浏览器降噪基础上使用 RNNoise。关联 #53。
+- 语音性能面板可导出最近两分钟的网关、语音和麦克风诊断，帮助定位掉线和后台采音中断。后台采音仍受浏览器和操作系统限制。关联 #49、#55。
+- 将插件入口移至语音工作区顶部工具栏，管理员可固定插件快捷入口。关联 #56。
+- 支持有有效期的私密工作区邀请，恢复 KAAK 欢迎页，并修复演示页皮肤菜单被遮挡及首次下载较大皮肤时容易超时的问题。README 补齐五款皮肤截图。
 
 ### [v0.3.0](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.0) · 2026-11-03
 

@@ -27,6 +27,7 @@ const settings = (extra = {}) => ({
   welcomeDefaults: { zh: "", en: "", de: "", ru: "", ja: "" },
   lastTestAt: null, lastTestLatencyMs: null, lastTestError: null,
   webRtcEnabled: false, webRtcUdpStart: 40000, webRtcUdpEnd: 40099,
+  voiceProfile: "auto", voiceTurnUrls: "", hasVoiceTurnSecret: false, voiceTurnTtlSeconds: 21600, voiceOpusWs: false, voiceJitterMaxMs: 300,
   relayConfigured: false, relayEnabled: false, relayName: "", relayTarget: "", hasRelayToken: false,
   relayNodes: [], internalPort: 3040, updatedAt: "2026-10-01T00:00:00Z", ...extra,
 });
@@ -45,6 +46,7 @@ const defaults = path => ({
   "/session": { authenticated: true, mustChangePassword: false, csrfToken: "test-csrf" },
   "/server": settings(), "/overview": overview, "/sessions": { sessions: [] }, "/invites": { invites: [] },
   "/diagnostics": { gateway: { version: "test", node: "test", platform: "test", arch: "test" }, database: { schemaVersion: 1 }, sessions: { created: 0 } },
+  "/update": { currentVersion: "test", deployment: { mode: "source", platform: "test", architecture: "test", applyAllowed: false, reasonCode: "DEPLOYMENT_SOURCE", upgradePath: "source" }, task: null },
   "/logs?limit=100": { available: false, entries: [], sessions: [] }, "/audit?limit=50": { events: [] },
   "/skins": { skins: [], defaultSkinId: "builtin.light" },
   "/ts-admin/settings": tsSettings(), "/ts-admin/overview": tsOverview(),
@@ -227,6 +229,60 @@ test("ICE settings load, submit and preserve edits made during a pending save", 
   assert.equal(serverModel.serverForm.webRtcPublicHost, "new-media.example.com");
   assert.equal(serverModel.serverForm.webRtcIpv6Enabled, false);
   assert.equal(serverModel.serverForm.webRtcStunServer, "");
+});
+
+test("an unrelated settings save omits untouched voice overrides", async () => {
+  await mount();
+  const inheritedVoice = { voiceProfile: "adaptive", voiceTurnUrls: "turn:turn.example.com:3478", hasVoiceTurnSecret: true,
+    voiceTurnTtlSeconds: 3600, voiceOpusWs: true, voiceJitterMaxMs: 200 };
+  handler = path => Promise.resolve(json(path === "/server" ? settings(inheritedVoice) : defaults(path)));
+  await serverModel.loadServerSettings();
+  serverModel.serverForm.siteName = "Renamed";
+  handler = (path, init) => {
+    if (path !== "/server" || init.method !== "PUT") return Promise.resolve(json(defaults(path)));
+    const submitted = JSON.parse(init.body);
+    assert.equal(submitted.siteName, "Renamed");
+    for (const key of ["voiceProfile", "voiceTurnUrls", "voiceTurnSecret", "voiceTurnSecretAction", "voiceTurnTtlSeconds", "voiceOpusWs", "voiceJitterMaxMs"]) {
+      assert.equal(Object.hasOwn(submitted, key), false, `${key} must remain inherited when untouched`);
+    }
+    return Promise.resolve(json({ ok: true, settings: settings({ ...inheritedVoice, siteName: "Renamed" }) }));
+  };
+  await serverModel.saveServerSettings();
+  assert.equal(state.errorMessage, "");
+});
+
+test("voice settings load, submit secrets once, and preserve edits made during a pending save", async () => {
+  await mount();
+  const voice = { voiceProfile: "adaptive", voiceTurnUrls: "turn:turn.example.com:3478", hasVoiceTurnSecret: true,
+    voiceTurnTtlSeconds: 3600, voiceOpusWs: true, voiceJitterMaxMs: 200 };
+  handler = path => Promise.resolve(json(path === "/server" ? settings(voice) : defaults(path)));
+  await serverModel.loadServerSettings();
+  for (const [key, value] of Object.entries(voice)) assert.equal(serverModel.serverForm[key], value);
+  Object.assign(serverModel.serverForm, {
+    voiceProfile: "legacy", voiceTurnUrls: "turn:changed.example.com:3478", voiceTurnTtlSeconds: 7200,
+    voiceOpusWs: false, voiceJitterMaxMs: 240, voiceTurnSecret: "fixture-turn-shared-secret", voiceTurnSecretAction: "replace",
+  });
+  const save = deferred();
+  handler = (path, init) => {
+    if (path !== "/server" || init.method !== "PUT") return Promise.resolve(json(defaults(path)));
+    const submitted = JSON.parse(init.body);
+    assert.equal(submitted.voiceProfile, "legacy");
+    assert.equal(submitted.voiceTurnUrls, "turn:changed.example.com:3478");
+    assert.equal(submitted.voiceTurnSecret, "fixture-turn-shared-secret");
+    assert.equal(submitted.voiceTurnSecretAction, "replace");
+    assert.equal(submitted.voiceTurnTtlSeconds, 7200);
+    assert.equal(submitted.voiceOpusWs, false);
+    assert.equal(submitted.voiceJitterMaxMs, 240);
+    return save.promise;
+  };
+  const pending = serverModel.saveServerSettings();
+  serverModel.serverForm.voiceTurnUrls = "turn:new-turn.example.com:3478";
+  save.resolve(json({ ok: true, settings: settings(voice) }));
+  await pending;
+  assert.equal(serverModel.serverForm.voiceTurnUrls, "turn:new-turn.example.com:3478");
+  assert.equal(serverModel.serverForm.voiceTurnSecret, "");
+  assert.equal(serverModel.serverForm.voiceTurnSecretAction, "keep");
+  assert.equal(serverModel.serverForm.hasVoiceTurnSecret, true);
 });
 
 test("settings saves preserve relay edits, removals and additions made while awaiting the server", async () => {
@@ -452,6 +508,15 @@ test("store install submits the reviewed revision once and reloads the instance 
   assert.ok(skinsModel.skinManagerNotice);
 });
 function manifestForStoreTest() { return { id: "store-test", name: "Fixture", version: "1.0.0", author: "Fixture", license: "MIT", minAppVersion: "0.2.8", installedAt: 1 }; }
+
+test("all update maintenance copy is explicit in each supported language", async () => {
+  const { adminOrganizationCopy } = await vite.ssrLoadModule("/src/i18n/admin-organization.ts");
+  const keys = Object.keys(adminOrganizationCopy.zh).filter(key => key.startsWith("update")).sort();
+  assert.ok(keys.length >= 30);
+  for (const language of ["zh", "en", "de", "ru", "ja"]) {
+    for (const key of keys) assert.ok(adminOrganizationCopy[language][key]?.trim(), `${language}.${key}`);
+  }
+});
 
 test("all store translations are explicit in each supported language", async () => {
   const { skinStoreCopy } = await vite.ssrLoadModule("/src/i18n/skin-store.ts");
@@ -707,11 +772,56 @@ test("settings and operations render explicit localized sections with valid deep
     const settingsHtml = await renderToString(createSSRApp(Settings, { model: state.serverSettings, i18n: state.i18n, initialSection: "site", welcomeLanguage: "zh" }));
     assert.ok(settingsHtml.includes(translations.adminSiteAnnouncement));
     assert.ok(settingsHtml.includes('data-admin-section="site"'));
+    assert.ok(settingsHtml.includes('data-admin-section="voice"'));
+    assert.ok(settingsHtml.includes(state.i18n.tr("voiceSettings")));
+    assert.ok(settingsHtml.includes(state.i18n.tr("turnSettings")));
     assert.ok(!settingsHtml.includes("undefined"));
     const operationsHtml = await renderToString(createSSRApp(Operations, { model: state.adminOperations, i18n: state.i18n, initialSection: "maintenance" }));
     assert.ok(operationsHtml.includes(translations.adminBrowserSessionsLead));
     assert.ok(operationsHtml.includes('data-admin-section="maintenance"'));
     assert.ok(!operationsHtml.includes("undefined"));
+  }
+});
+
+test("check-only deployments retain release checks and notes without install controls", async () => {
+  const { createSSRApp } = await import("vue");
+  const { renderToString } = await import("vue/server-renderer");
+  const { default: Operations } = await vite.ssrLoadModule("/src/components/admin/AdminOperations.vue");
+  await mount("/admin/operations?section=maintenance");
+  const model = reactive(state.adminOperations);
+  for (const [mode, reasonCode] of [["source", "DEPLOYMENT_SOURCE"], ["docker", "DEPLOYMENT_DOCKER"],
+    ["release-package", "WINDOWS_APPLY_UNVERIFIED"], ["release-package", "LINUX_ARM64_APPLY_UNVERIFIED"], ["release-package", "DEPLOYMENT_SUPERVISED"]]) {
+    model.operations.update.deployment = { mode, platform: "linux", architecture: "x64", applyAllowed: false, reasonCode, upgradePath: "release-package" };
+    let checked = false;
+    handler = path => {
+      assert.equal(path, "/update/check"); checked = true;
+      return Promise.resolve(json({ currentVersion: "0.3.2", releases: [{ version: "0.4.0", canApply: false, blockedReason: reasonCode,
+        tag: "v0.4.0", assetName: "webspeak-webclient-v0.4.0-linux-x64.tar.gz", assetSize: 100,
+        assetAvailable: true, hasChecksums: true, digest: null,
+        publishedAt: "2026-11-25T00:00:00.000Z", releaseUrl: "https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.4.0" }] }));
+    };
+    await model.checkForUpdates();
+    assert.equal(checked, true);
+    assert.equal(state.errorMessage, "");
+    const html = await renderToString(createSSRApp(Operations, { model: state.adminOperations, i18n: state.i18n, initialSection: "maintenance" }));
+    assert.ok(html.includes(state.i18n.tr("updateCheckAction")), reasonCode);
+    assert.ok(html.includes("/releases/tag/v0.4.0"), reasonCode);
+    assert.ok(html.includes('data-admin-update="check"'), reasonCode);
+    assert.ok(!html.includes('data-admin-update="apply"'), reasonCode);
+    if (reasonCode === "DEPLOYMENT_SUPERVISED") assert.ok(html.includes(state.i18n.tr("updateBlockedSupervised")));
+  }
+});
+
+test("update error codes resolve to their dedicated five-language labels", async () => {
+  const { adminOrganizationCopy } = await vite.ssrLoadModule("/src/i18n/admin-organization.ts");
+  await mount("/admin/server");
+  for (const language of ["zh", "en", "de", "ru", "ja"]) {
+    state.language = language;
+    const copy = adminOrganizationCopy[language];
+    assert.equal(state.i18n.errorText("UPDATE_LOCK_FAILED"), copy.updateErrorLockFailed);
+    assert.equal(state.i18n.errorText("UPDATE_UNAVAILABLE"), copy.updateErrorUnavailable);
+    assert.equal(state.i18n.errorText("UPDATE_RESTART_UNAVAILABLE"), copy.updateErrorUnavailable);
+    assert.notEqual(state.i18n.errorText("UPDATE_LOCK_FAILED"), copy.updateErrorGeneric);
   }
 });
 

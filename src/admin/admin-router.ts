@@ -12,6 +12,7 @@ import { createPluginAdminRouter } from "../plugins/admin-router.js";
 import type { PluginRegistry } from "../plugins/registry.js";
 import type { PluginStore } from "../plugins/store.js";
 import type { PluginRuntime } from "../plugins/runtime.js";
+import { UpdateError, type UpdateService } from "../updater/update-service.js";
 
 export interface AdminConnectionRecord {
   id: string;
@@ -45,6 +46,9 @@ export interface AdminRouterOptions {
   pluginRegistry?: PluginRegistry;
   pluginStore?: PluginStore;
   pluginRuntime?: PluginRuntime;
+  updateService?: UpdateService;
+  /** Stops the current process after the update response has been flushed. */
+  restartAfterUpdate?: () => void;
   startedAt: number;
   clientIp?: (request: Request) => string;
 }
@@ -414,6 +418,63 @@ export function createAdminRouter(options: AdminRouterOptions): Router {
     }
   });
 
+  router.get("/update", (_request, response) => {
+    if (!options.updateService) {
+      response.json({
+        currentVersion: options.version ?? "0.0.0",
+        deployment: {
+          mode: "source",
+          platform: process.platform,
+          architecture: process.arch,
+          applyAllowed: false,
+          reasonCode: "UPDATE_UNAVAILABLE",
+          upgradePath: "source",
+        },
+        task: null,
+      });
+      return;
+    }
+    response.json(options.updateService.getStatus());
+  });
+
+  router.post("/update/check", requireSameOrigin, requireCsrf(options.sessions), async (_request, response) => {
+    if (!options.updateService) {
+      response.status(503).json({ ok: false, code: "UPDATE_UNAVAILABLE" });
+      return;
+    }
+    try {
+      response.json(await options.updateService.checkForUpdates());
+    } catch (error: unknown) {
+      sendUpdateError(response, error);
+    }
+  });
+
+  router.post("/update/apply", requireSameOrigin, requireCsrf(options.sessions), async (request, response) => {
+    if (!options.updateService) {
+      response.status(503).json({ ok: false, code: "UPDATE_UNAVAILABLE" });
+      return;
+    }
+    if (!options.restartAfterUpdate) {
+      response.status(503).json({ ok: false, code: "UPDATE_RESTART_UNAVAILABLE" });
+      return;
+    }
+    try {
+      const body = asRecord(request.body);
+      const version = readString(body, "version", 32);
+      const confirmVersion = readString(body, "confirmVersion", 32);
+      if (version !== confirmVersion) throw new UpdateError("UPDATE_CONFIRMATION_REQUIRED", "The confirmation does not match the selected version.");
+      const task = await options.updateService.applyUpdate(version, confirmVersion);
+      options.service.database.addAudit("ADMIN_UPDATE_STARTED", { version });
+      response.status(202).json({ ok: true, task });
+      // Do not wait for the response to finish: a reverse proxy or a client
+      // that disconnects early must not leave the restart runner waiting for
+      // this process until its timeout expires.
+      setTimeout(() => options.restartAfterUpdate?.(), 250).unref();
+    } catch (error: unknown) {
+      sendUpdateError(response, error);
+    }
+  });
+
   router.put("/server", requireSameOrigin, requireCsrf(options.sessions), (request, response) => {
     try {
       options.service.updateSettings(readSettingsInput(asRecord(request.body)));
@@ -554,6 +615,13 @@ function readSettingsInput(body: Record<string, unknown>): AdminSettingsInput {
     webRtcStunServer: body.webRtcStunServer as string | undefined,
     webRtcUdpStart: readOptionalInteger(body, "webRtcUdpStart"),
     webRtcUdpEnd: readOptionalInteger(body, "webRtcUdpEnd"),
+    voiceProfile: body.voiceProfile as AdminSettingsInput["voiceProfile"],
+    voiceTurnUrls: typeof body.voiceTurnUrls === "string" ? body.voiceTurnUrls.slice(0, 4096) : undefined,
+    voiceTurnSecret: typeof body.voiceTurnSecret === "string" ? body.voiceTurnSecret.slice(0, 512) : undefined,
+    voiceTurnSecretAction: readPasswordAction(body.voiceTurnSecretAction),
+    voiceTurnTtlSeconds: readOptionalInteger(body, "voiceTurnTtlSeconds"),
+    voiceOpusWs: typeof body.voiceOpusWs === "boolean" ? body.voiceOpusWs : undefined,
+    voiceJitterMaxMs: readOptionalInteger(body, "voiceJitterMaxMs"),
     relaySettingsAction: readRelaySettingsAction(body.relaySettingsAction),
     relayEnabled: body.relayEnabled === true,
     relayName: typeof body.relayName === "string" ? body.relayName.slice(0, 80) : undefined,
@@ -813,4 +881,16 @@ function sendAdminError(response: Response, error: unknown): void {
     return;
   }
   response.status(500).json({ ok: false, code: "INTERNAL_ERROR" });
+}
+
+function sendUpdateError(response: Response, error: unknown): void {
+  if (error instanceof UpdateError) {
+    response.status(error.statusCode).json({ ok: false, code: error.code, message: error.message });
+    return;
+  }
+  if (error instanceof AdminInputError) {
+    response.status(400).json({ ok: false, code: error.code });
+    return;
+  }
+  response.status(500).json({ ok: false, code: "UPDATE_FAILED" });
 }

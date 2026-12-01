@@ -3,8 +3,10 @@ import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createAccelerationRelayServer } from "./server/acceleration-relay.js";
 import { normalizeScreenShareIceServers, type ScreenShareIceServer } from "./server/screen-share.js";
+import { readVoiceIceConfig } from "./server/voice-ice-config.js";
 import { SkinRegistry } from "./admin/skin-registry.js";
 import { PluginRegistry } from "./plugins/registry.js";
+import { UpdateService } from "./updater/update-service.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -17,6 +19,7 @@ const LOG_DIR = path.join(DATA_DIR, "logs");
 const STATIC_DIR = path.join(ROOT_DIR, "web", "dist");
 const APP_VERSION = readPackageVersion();
 const SCREEN_SHARE_ICE_SERVERS = readScreenShareIceServers(process.env.WEBSPEAK_SCREEN_SHARE_ICE_SERVERS);
+const VOICE_ICE_CONFIG = readVoiceIceConfig(process.env);
 
 async function main() {
   if (process.env.WEBSPEAK_MODE?.trim().toLowerCase() === "relay") {
@@ -42,6 +45,8 @@ async function main() {
     CONFIG_PATH,
     undefined,
     APP_VERSION,
+    undefined,
+    VOICE_ICE_CONFIG,
   );
   await adminService.initialize();
   removeObsoleteBootstrapFile();
@@ -52,17 +57,48 @@ async function main() {
   logger.info({ dataDir: DATA_DIR }, "Starting WebSpeak server");
 
   const hasCert = existsSync(path.join(CERT_DIR, "cert.pem"));
+  const updateService = new UpdateService({
+    rootDir: ROOT_DIR,
+    dataDir: DATA_DIR,
+    currentVersion: APP_VERSION,
+    logger,
+    port: APP_PORT,
+    https: hasCert,
+  });
+  updateService.initialize();
 
-  const webServer = createWebServer({
+  let webServer: ReturnType<typeof createWebServer> | undefined;
+  webServer = createWebServer({
     port: APP_PORT,
     version: APP_VERSION,
     logFile: path.join(LOG_DIR, "webspeak.log"),
     staticDir: STATIC_DIR,
     certDir: hasCert ? CERT_DIR : undefined,
+    updateService,
+    restartAfterUpdate: () => {
+      void (async () => {
+        if (!updateService.runnerStillHealthy()) {
+          // 202 already promised a restart, but the helper died before this
+          // process left. Stay up and reconcile instead of reporting success
+          // and silently abandoning the update.
+          logger.warn("The restart runner is no longer healthy; keeping this process and reconciling the update state");
+          try { updateService.initialize(); }
+          catch (error) { logger.warn({ err: error instanceof Error ? error.message : String(error) }, "Update state could not be reconciled"); }
+          return;
+        }
+        logger.info("Stopping for scheduled update");
+        try { await webServer?.stop(); }
+        catch (error) { logger.warn({ err: error instanceof Error ? error.message : String(error) }, "Web server did not stop cleanly for update"); }
+        database.close();
+        process.exit(0);
+      })();
+    },
     voiceBridgeOptions: {
       joinTickets,
       trustedProxies: readTrustedProxies(process.env.WEBSPEAK_TRUSTED_PROXIES),
       webRtc: () => adminService.getWebRtcAudioOptions(),
+      // Read per new connection so console changes apply without a process restart.
+      voiceIce: () => adminService.getVoiceIceConfig(),
       screenShareIceServers: () => SCREEN_SHARE_ICE_SERVERS,
       // The public gateway only uses the relay configuration explicitly
       // saved in the admin console. Environment variables belong to the
@@ -109,7 +145,13 @@ async function runRelayMode(): Promise<void> {
     import("./server/voice-gateway.js"),
   ]);
   const logger = createLogger(LOG_DIR);
+  const [{ WebSpeakDatabase }, { loadOrCreateMasterSecret }, { WorkspaceInvites }] = await Promise.all([
+    import("./persistence/database.js"), import("./security/master-secret.js"), import("./server/workspace-invites.js"),
+  ]);
+  const inviteDatabase = new WebSpeakDatabase(path.join(DATA_DIR, "webspeak.db"));
+  const workspaceInvites = new WorkspaceInvites(inviteDatabase, loadOrCreateMasterSecret(path.join(DATA_DIR, "master.key")));
   const voiceGateway = createVoiceGatewayServer({
+    workspaceInvites,
     host: voiceHost,
     port: voicePort,
     sharedToken: token,
@@ -127,6 +169,7 @@ async function runRelayMode(): Promise<void> {
         : {}),
       udpPortRange: [webRtcUdpStart, webRtcUdpEnd] as [number, number],
     },
+    voiceIce: VOICE_ICE_CONFIG,
     screenShareIceServers: SCREEN_SHARE_ICE_SERVERS,
     trustedProxies: readTrustedProxies(process.env.WEBSPEAK_TRUSTED_PROXIES),
   });
@@ -144,7 +187,7 @@ async function runRelayMode(): Promise<void> {
     if (stopping) return;
     stopping = true;
     relay.close();
-    void voiceGateway.stop().finally(() => process.exit(0));
+    void voiceGateway.stop().finally(() => { inviteDatabase.close(); process.exit(0); });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

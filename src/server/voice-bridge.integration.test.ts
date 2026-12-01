@@ -11,7 +11,8 @@ import { OpusEncoder } from "./opus-codec.js";
 import { normalizeTeamSpeakKickedReason } from "../errors.js";
 import type { TSClient, TSClientAvatar, TSDirectorySnapshot } from "./ts-client.js";
 import type { AudioFlowStats } from "./audio-stats.js";
-import type { WebRtcAudioSession } from "./webrtc-audio.js";
+import type { WebRtcAudioSession, WebRtcAudioOptions } from "./webrtc-audio.js";
+import type { VoiceBridgeOptions } from "./voice-bridge.js";
 
 // Real loopback HTTP/WebSocket and native codec, with only the external SDK
 // replaced. This validates gateway wiring, not a connection to TeamSpeak.
@@ -27,7 +28,10 @@ class TeamSpeakStub extends EventEmitter {
   async connect() { this.connectCalls++; this.disconnected = false; if (this.emitDirectorySnapshotOnConnect) this.emit("directorySnapshot", this.directory); }
   async disconnect() { this.disconnected = true; }
   getClientId() { return 1; }
-  getChannelId() { return 1n; }
+  channelId = 1n;
+  lastChannelPassword = "";
+  async switchChannel(id: bigint, password?: string) { this.channelId = id; this.lastChannelPassword = password ?? ""; }
+  getChannelId() { return this.channelId; }
   isConnected() { return !this.disconnected; }
   async getServerInfo() { this.serverInfoCalls++; return { name: "兄弟们的teamspeak", iconId: null }; }
   async getServerPresentation() {
@@ -43,15 +47,25 @@ class TeamSpeakStub extends EventEmitter {
 }
 
 async function fixture(t: TestContext, overrides: {
-  createTeamSpeakClient?: () => TSClient;
+  createTeamSpeakClient?: (options: import("./ts-client.js").TSClientOptions) => TSClient;
   createEncoder?: () => Pick<OpusEncoder, "encode" | "dispose">;
   configureSdk?: (sdk: TeamSpeakStub) => void;
   waitForFirstMessage?: boolean;
+  createWorkspaceInvite?: import("./voice-bridge.js").VoiceBridgeOptions["createWorkspaceInvite"];
+  connection?: Partial<import("./join-ticket.js").JoinTicketPayload>;
+  webRtc?: WebRtcAudioOptions;
+  voiceIce?: VoiceBridgeOptions["voiceIce"];
+  headers?: Record<string, string>;
 } = {}) {
   const sdk = new TeamSpeakStub();
   overrides.configureSdk?.(sdk);
   const tickets = new JoinTicketStore();
-  const bridge = new VoiceBridge({ joinTickets: tickets }, pino({ enabled: false }), undefined, {
+  const bridge = new VoiceBridge({
+    joinTickets: tickets,
+    createWorkspaceInvite: overrides.createWorkspaceInvite,
+    ...(overrides.webRtc ? { webRtc: overrides.webRtc } : {}),
+    ...(overrides.voiceIce ? { voiceIce: overrides.voiceIce } : {}),
+  }, pino({ enabled: false }), undefined, {
     createTeamSpeakClient: overrides.createTeamSpeakClient ?? (() => sdk as unknown as TSClient),
     ...(overrides.createEncoder ? { createEncoder: overrides.createEncoder } : {}),
   });
@@ -62,8 +76,8 @@ async function fixture(t: TestContext, overrides: {
   await once(server, "listening");
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const ticket = tickets.create({ target: { host: "voice.example.invalid", port: 9987 }, nickname: "Test", serverPassword: "" });
-  const socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws/voice?ticket=${ticket}`);
+  const ticket = tickets.create({ target: { host: "voice.example.invalid", port: 9987 }, nickname: "Test", serverPassword: "", ...overrides.connection });
+  const socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws/voice?ticket=${ticket}`, overrides.headers ? { headers: overrides.headers } : undefined);
   const messages: Array<{ data: Buffer; binary: boolean }> = [];
   socket.on("message", (data, binary) => messages.push({ data: data as Buffer, binary }));
   const first = once(socket, "message");
@@ -80,6 +94,7 @@ async function fixture(t: TestContext, overrides: {
   const entries = (bridge as unknown as { entries: Map<string, {
     id: string; ws: WebSocket; audio: AudioFlowStats; webrtc: WebRtcAudioSession | null;
     isAlive: boolean; lastPongAt: number; missedHeartbeats: number; avatarCache: Map<string, string | null>;
+    channelTree: import("../shared/voice-models.js").ChannelInfo[];
     members: Map<number, { id: number; uid: string }>; eventLog: unknown[];
   }> }).entries;
   return { bridge, sdk, socket, messages, entries, wss };
@@ -99,6 +114,18 @@ function waitForMessage<T extends Record<string, unknown>>(socket: WebSocket, ty
       if (message.type === type) resolve(message as unknown as T);
     });
   });
+}
+
+async function waitForBufferedMessage<T extends Record<string, unknown>>(
+  messages: Array<{ data: Buffer; binary: boolean }>,
+  type: string,
+): Promise<T> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const found = messages.find(message => !message.binary && (JSON.parse(message.data.toString()) as { type?: string }).type === type);
+    if (found) return JSON.parse(found.data.toString()) as T;
+    await nextTurn();
+  }
+  throw new Error(`message ${type} was not published`);
 }
 
 // The native Opus codec is unavailable in some environments. These tests only
@@ -146,6 +173,96 @@ test("server identity lookup waits until the directory sync publishes the connec
   assert.equal(f.sdk.serverPresentationCalls, 1);
   assert.ok(f.bridge.getActiveCount() > 0);
 });
+
+test("a direct connection keeps the legacy audio profile and the original media path", { timeout: 5_000 }, async t => {
+  const f = await fixture(t, {
+    webRtc: { enabled: true, stunServer: "stun:stun.example.invalid:3478" },
+    voiceIce: {
+      servers: [],
+      transportPolicy: "all",
+      gatewayTransportPolicy: "all",
+      profile: "auto",
+      opusWebSocket: false,
+      jitterMaxMs: 300,
+    },
+  });
+  const connected = await waitForBufferedMessage<Record<string, unknown>>(f.messages, "connected");
+  assert.equal(connected.voiceProfile, "legacy");
+  assert.equal(connected.webrtcAvailable, true);
+  assert.equal(connected.webrtcUnavailableReason, undefined);
+  assert.equal(connected.audioFrameVersion, undefined);
+  assert.equal(connected.audioUplinkCodecs, undefined);
+  assert.equal(connected.audioJitterMaxMs, undefined);
+  assert.equal(connected.voiceIceTransportPolicy, "all");
+  assert.deepEqual(connected.voiceIceServers, [{ urls: "stun:stun.example.invalid:3478" }]);
+});
+
+test("an explicit adaptive profile enables the new audio path on a direct connection", { timeout: 5_000 }, async t => {
+  const f = await fixture(t, {
+    webRtc: { enabled: true },
+    voiceIce: {
+      servers: [],
+      transportPolicy: "all",
+      gatewayTransportPolicy: "all",
+      profile: "adaptive",
+      opusWebSocket: true,
+      jitterMaxMs: 300,
+    },
+  });
+  const connected = await waitForBufferedMessage<Record<string, unknown>>(f.messages, "connected");
+  assert.equal(connected.voiceProfile, "adaptive");
+  assert.equal(connected.webrtcAvailable, true);
+  assert.equal(connected.audioFrameVersion, 2);
+  assert.deepEqual(connected.audioUplinkCodecs, ["pcm", "opus"]);
+  assert.equal(connected.audioJitterMaxMs, 300);
+});
+
+test("a Cloudflare request opts into adaptive audio without inventing an ICE host", { timeout: 5_000 }, async t => {
+  const f = await fixture(t, {
+    webRtc: { enabled: true },
+    voiceIce: {
+      servers: [],
+      transportPolicy: "all",
+      gatewayTransportPolicy: "all",
+      profile: "auto",
+      opusWebSocket: false,
+      jitterMaxMs: 300,
+    },
+    headers: { "cf-ray": "test-ray" },
+  });
+  const connected = await waitForBufferedMessage<Record<string, unknown>>(f.messages, "connected");
+  assert.equal(connected.voiceProfile, "adaptive");
+  assert.equal(connected.webrtcAvailable, false);
+  assert.equal(connected.webrtcUnavailableReason, "NO_MEDIA_PATH");
+  assert.equal(connected.audioFrameVersion, 2);
+  assert.deepEqual(connected.audioUplinkCodecs, ["pcm"]);
+  assert.equal(connected.audioJitterMaxMs, 300);
+  assert.deepEqual(connected.voiceIceServers, []);
+});
+
+
+test("a voice ICE getter is resolved when a new connection is accepted", { timeout: 5_000 }, async t => {
+  let calls = 0;
+  const f = await fixture(t, {
+    webRtc: { enabled: true },
+    voiceIce: () => {
+      calls++;
+      return {
+        servers: [],
+        transportPolicy: "all",
+        gatewayTransportPolicy: "all",
+        profile: "auto",
+        opusWebSocket: false,
+        jitterMaxMs: 300,
+      };
+    },
+    headers: { "cf-ray": "console-refresh-ray" },
+  });
+  const connected = await waitForBufferedMessage<Record<string, unknown>>(f.messages, "connected");
+  assert.equal(calls, 1);
+  assert.equal(connected.voiceProfile, "adaptive");
+});
+
 
 test("a TeamSpeak drop before the directory sync fails the connection instead of stalling", { timeout: 5_000 }, async t => {
   const f = await fixture(t, {
@@ -428,3 +545,53 @@ for (const order of ["kick-first", "disconnect-first"] as const) {
     assert.match(failures[0].detail, /Removed by operator/);
   });
 }
+
+
+test("workspace invitations use authenticated session credentials and remember only successful channel passwords", async t => {
+  let credentials: unknown;
+  const f = await fixture(t, { connection: { serverPassword: "server-secret", invitationTarget: { host: "original.example.com", port: 9987 } },
+    createWorkspaceInvite: (value, minutes) => { credentials = value; assert.equal(minutes, 60); return { token: "wi_" + "x".repeat(43), expiresAt: Date.now()+3600000 }; },
+  });
+  while (!messageTypes(f.messages).includes("connected")) await nextTurn();
+  const entry = [...f.entries.values()][0]!;
+  entry.channelTree.push({ id: "1", parentID: "0", name: "Locked", passwordProtected: true });
+  let reply = waitForMessage(f.socket, "error");
+  f.socket.send(JSON.stringify({ type: "createInvite", requestId: "missing-password", payload: { expiresInMinutes: 60 } }));
+  assert.equal(((await reply).error as { code: string }).code, "CHANNEL_PASSWORD_REQUIRED");
+  const switched = waitForMessage(f.socket, "channelSwitched");
+  f.socket.send(JSON.stringify({ type: "switchChannel", requestId: "switch", payload: { channelId: "1", password: "channel-secret" } }));
+  await switched;
+  reply = waitForMessage(f.socket, "inviteCreated");
+  f.socket.send(JSON.stringify({ type: "createInvite", requestId: "invite", payload: { expiresInMinutes: 60, target: "127.0.0.1", channelId: "999" } }));
+  const result = await reply;
+  assert.equal(result.requestId, "invite");
+  assert.deepEqual(credentials, { target: { host: "original.example.com", port: 9987 }, serverPassword: "server-secret", channelId: "1", channelPassword: "channel-secret" });
+  assert.ok(!JSON.stringify(f.messages).includes("server-secret"));
+  assert.ok(!JSON.stringify(f.messages).includes("channel-secret"));
+});
+
+test("an invited connection joins its bound channel using server-only credentials before reporting connected", async t => {
+  let sdk: TeamSpeakStub;
+  const f = await fixture(t, { connection: { serverPassword: "private-server", channelId: "9", channelPassword: "private-channel" },
+    configureSdk: value => { sdk = value; },
+    createTeamSpeakClient: options => { assert.equal(options.serverPassword, "private-server"); return sdk as unknown as TSClient; },
+  });
+  while (!messageTypes(f.messages).includes("connected")) await nextTurn();
+  assert.equal(f.sdk.channelId, 9n);
+  assert.equal(f.sdk.lastChannelPassword, "private-channel");
+  assert.ok(!JSON.stringify(f.messages).includes("private-channel"));
+  assert.ok(!JSON.stringify(f.messages).includes("private-server"));
+});
+
+
+test("an authenticated creator may supply a missing server password without disclosing it to the recipient", async t => {
+ const f=await fixture(t,{createWorkspaceInvite: credentials=>{
+  assert.equal(credentials.serverPassword,"creator-provided");
+  return {token:"wi_"+"a".repeat(43),expiresAt:Date.now()+60000};
+ }});
+ while(!messageTypes(f.messages).includes("connected"))await nextTurn();
+ const reply=waitForMessage(f.socket,"inviteCreated");
+ f.socket.send(JSON.stringify({type:"createInvite",requestId:"provided",payload:{expiresInMinutes:1,serverPassword:"creator-provided"}}));
+ assert.equal((await reply).requestId,"provided");
+ assert.ok(!JSON.stringify(f.messages).includes("creator-provided"));
+});

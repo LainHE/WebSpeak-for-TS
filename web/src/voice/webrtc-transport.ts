@@ -1,7 +1,9 @@
 import { isSessionDescription, type WebRtcClientMessage } from "../../../src/shared/webrtc.js";
+import { hasVoiceTurnServer, type VoiceIceServer } from "../../../src/shared/voice-ice.js";
 import { createWebRtcInput, type WebRtcInput } from "./webrtc-input.js";
 import { createMicrophoneMeter, type MicrophoneMeter } from "./microphone-meter.js";
 import { createWebRtcPlayback, type WebRtcPlaybackOptions } from "./webrtc-playback.js";
+import { addOpusFmtpParameters } from "../../../src/shared/opus-sdp.js";
 
 interface Microphone {
   context: AudioContext;
@@ -17,14 +19,17 @@ interface Connection {
 interface TransportOptions {
   prepareMicrophone(): Promise<Microphone | null>;
   stunServer?(): string;
-  stopPcm(): void;
+  iceServers?(): VoiceIceServer[];
+  iceTransportPolicy?(): RTCIceTransportPolicy;
   muted(): boolean;
   inputVolume(): number;
   accompanimentActive(): boolean;
   releaseAccompaniment(): void;
   onLevel(rms: number | null, track: MediaStreamTrack): void;
   onReady(): void;
-  onFallback(reason: string, isCurrent: () => boolean): Promise<void>;
+  onConnectionState?(state: RTCPeerConnectionState): void;
+  onIceCandidateError?(errorCode: number, url?: string): void;
+  onFailure(reason: string, isCurrent: () => boolean): Promise<void>;
   playback: WebRtcPlaybackOptions;
 }
 
@@ -36,6 +41,7 @@ interface Attempt {
   active: boolean;
   closed: boolean;
   answerTimer: number | null;
+  connectionTimer: number | null;
   cancelIce: (() => void) | null;
 }
 
@@ -68,6 +74,8 @@ export function createWebRtcTransport(options: TransportOptions) {
       previous.active = false;
       if (previous.answerTimer !== null) window.clearTimeout(previous.answerTimer);
       previous.answerTimer = null;
+      if (previous.connectionTimer !== null) window.clearTimeout(previous.connectionTimer);
+      previous.connectionTimer = null;
       const cancelIce = previous.cancelIce;
       previous.cancelIce = null;
       if (cancelIce) clean(cancelIce);
@@ -79,19 +87,28 @@ export function createWebRtcTransport(options: TransportOptions) {
     if (peer) {
       clean(() => { peer.ontrack = null; });
       clean(() => { peer.onconnectionstatechange = null; });
+      clean(() => { peer.onicecandidateerror = null; });
       clean(() => peer.close());
     }
   }
 
-  async function fail(record: Attempt, reason: string): Promise<void> {
+  async function failAttempt(record: Attempt, reason: string): Promise<void> {
     if (!isCurrent(record)) return;
-    // Signaling is best-effort once the transport fails. It cannot prevent
-    // local teardown or compatibility capture when the socket send throws.
+    // Signaling is best-effort once the transport fails. It cannot prevent local teardown when the socket send throws.
     clean(() => record.connection.send({ type: "webrtcStop" }));
     stop();
-    const fallbackGeneration = generation;
-    const isFallbackCurrent = (): boolean => generation === fallbackGeneration && record.connection.isCurrent();
-    if (isFallbackCurrent()) await options.onFallback(reason, isFallbackCurrent);
+    const failureGeneration = generation;
+    const isFailureCurrent = (): boolean => generation === failureGeneration && record.connection.isCurrent();
+    if (isFailureCurrent()) await options.onFailure(reason, isFailureCurrent);
+  }
+
+  function ready(record: Attempt): void {
+    if (!isCurrent(record) || record.active || record.peer?.connectionState !== "connected"
+      || record.peer.remoteDescription?.type !== "answer") return;
+    if (record.connectionTimer !== null) window.clearTimeout(record.connectionTimer);
+    record.connectionTimer = null;
+    record.active = true;
+    options.onReady();
   }
 
   async function waitForIce(record: Attempt, peer: RTCPeerConnection): Promise<void> {
@@ -107,7 +124,7 @@ export function createWebRtcTransport(options: TransportOptions) {
         resolve();
       };
       const onStateChange = (): void => { if (peer.iceGatheringState === "complete") finish(); };
-      const timer = window.setTimeout(finish, 5_000);
+      const timer = window.setTimeout(finish, 6_000);
       record.cancelIce = finish;
       peer.addEventListener("icegatheringstatechange", onStateChange);
     });
@@ -116,7 +133,7 @@ export function createWebRtcTransport(options: TransportOptions) {
   async function start(connection: Connection): Promise<void> {
     stop();
     const record: Attempt = { connection, peer: null, input: null, meter: null,
-      active: false, closed: false, answerTimer: null, cancelIce: null };
+      active: false, closed: false, answerTimer: null, connectionTimer: null, cancelIce: null };
     current = record;
     let microphone: Microphone | null;
     try { microphone = await options.prepareMicrophone(); }
@@ -127,10 +144,23 @@ export function createWebRtcTransport(options: TransportOptions) {
     if (!track || track.readyState !== "live") throw new Error("没有可用的麦克风音轨");
 
     try {
-      options.stopPcm();
       const stunServer = options.stunServer?.();
-      const peer = new RTCPeerConnection({ iceServers: stunServer ? [{ urls: stunServer }] : [] });
+      const configuredIceServers = options.iceServers?.() ?? [];
+      const iceServers = configuredIceServers.length ? configuredIceServers : (stunServer ? [{ urls: stunServer }] : []);
+      const iceTransportPolicy = options.iceTransportPolicy?.() ?? "all";
+      if (iceTransportPolicy === "relay" && !hasVoiceTurnServer(iceServers)) {
+        await failAttempt(record, "WEBRTC_NO_RELAY");
+        return;
+      }
+      const peer = new RTCPeerConnection({
+        iceServers,
+        iceTransportPolicy,
+        bundlePolicy: "max-bundle",
+      });
       record.peer = peer;
+      peer.onicecandidateerror = event => {
+        options.onIceCandidateError?.(event.errorCode, event.url);
+      };
       track.enabled = !options.muted();
       const input = createWebRtcInput(context, processedStream, options.muted() ? 0 : options.inputVolume());
       record.input = input;
@@ -138,33 +168,35 @@ export function createWebRtcTransport(options: TransportOptions) {
       peer.ontrack = event => {
         if (!isCurrent(record)) return;
         try { playback.attach(event.streams[0] ?? new MediaStream([event.track])); }
-        catch { void fail(record, "WEBRTC_PLAYBACK_FAILED"); }
+        catch { void failAttempt(record, "WEBRTC_PLAYBACK_FAILED"); }
       };
       record.meter = createMicrophoneMeter(context, stream, rms => options.onLevel(rms, track));
       peer.onconnectionstatechange = () => {
-        if (isCurrent(record) && peer.connectionState === "failed") void fail(record, "WEBRTC_CONNECTION_FAILED");
+        options.onConnectionState?.(peer.connectionState);
+        if (isCurrent(record) && peer.connectionState === "failed") void failAttempt(record, "WEBRTC_CONNECTION_FAILED");
+        else ready(record);
       };
+      options.onConnectionState?.(peer.connectionState);
 
-      record.active = true;
       const offer = await peer.createOffer();
       if (!isCurrent(record)) return;
-      await peer.setLocalDescription(offer);
+      await peer.setLocalDescription({ ...offer, sdp: addOpusFmtpParameters(offer.sdp ?? "", ["stereo=1"]) });
       if (!isCurrent(record)) return;
       await waitForIce(record, peer);
       if (!isCurrent(record)) return;
       const description = peer.localDescription;
       if (!description || description.type !== "offer") throw new Error("WebRTC offer was not created");
       connection.send({ type: "webrtcOffer", payload: {
-        sdp: { type: "offer", sdp: description.sdp },
+        sdp: { type: "offer", sdp: addOpusFmtpParameters(description.sdp, ["stereo=1"]) },
         muted: options.muted(), accompanimentActive: options.accompanimentActive(),
       } });
       record.answerTimer = window.setTimeout(() => {
         if (!isCurrent(record)) return;
         record.answerTimer = null;
-        if (!peer.remoteDescription) void fail(record, "WEBRTC_ANSWER_TIMEOUT");
+        if (!peer.remoteDescription) void failAttempt(record, "WEBRTC_ANSWER_TIMEOUT");
       }, 8_000);
     } catch {
-      await fail(record, "WEBRTC_NEGOTIATION_FAILED");
+      await failAttempt(record, "WEBRTC_NEGOTIATION_FAILED");
     }
   }
 
@@ -177,16 +209,24 @@ export function createWebRtcTransport(options: TransportOptions) {
       if (!isCurrent(record)) return;
       if (record.answerTimer !== null) window.clearTimeout(record.answerTimer);
       record.answerTimer = null;
-      record.active = true;
-      options.onReady();
-    } catch { await fail(record, "WEBRTC_ANSWER_REJECTED"); }
+      // An SDP answer acknowledges signaling, not a working ICE/DTLS path.
+      // Keep compatibility audio until the peer really connects, and bound
+      // attempts that remain stuck in "connecting" without a failed event.
+      ready(record);
+      if (!record.active && record.connectionTimer === null) {
+        record.connectionTimer = window.setTimeout(() => {
+          record.connectionTimer = null;
+          if (isCurrent(record) && !record.active) void failAttempt(record, "WEBRTC_CONNECTION_TIMEOUT");
+        }, 15_000);
+      }
+    } catch { await failAttempt(record, "WEBRTC_ANSWER_REJECTED"); }
   }
 
   return {
     start, stop, applyAnswer,
     get generation(): number { return generation; },
     releaseInput(): void { releaseInput(); },
-    async fallback(reason: string): Promise<void> { if (current) await fail(current, reason); },
+    async fail(reason: string): Promise<void> { if (current) await failAttempt(current, reason); },
     get peer(): RTCPeerConnection | null { return current?.peer ?? null; },
     get input(): WebRtcInput | null { return current?.input ?? null; },
     get active(): boolean { return current?.active ?? false; },

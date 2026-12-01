@@ -26,6 +26,8 @@ v3 保留安全的标准元素和属性白名单；组件可通过完整页面 s
 
 可直接查看 [ILLUSIA 风示例源码](examples/illusia-voice/) 与 [示例说明](examples/ILLUSIA-VOICE.md)。它使用本地美术素材和 CSS 完整定制首页、语音房间、成员区、聊天空状态及播放器，同时沿用 WebSpeak 提供的基础翻译；也是管理控制台内置且不可移除的示例皮肤。
 
+宿主外壳与恢复入口的 toolbar 停靠见 [Host Chrome Toolbar 示例](examples/HOST-CHROME-TOOLBAR.md)：它用最小包演示 `mode: "toolbar"`、按页候选锚点、工具栏令牌、应用库去重和坏锚点回退，不包含任何真实服务器或成员数据。
+
 ## 使用与发布
 
 管理员在 `/admin/skins` 查看三款随 WebSpeak 提供的内置皮肤，并可导入、替换、启用/停用或删除实例自定义皮肤；还可指定访客首次访问时使用的默认皮肤。默认日间、默认夜间和 ILLUSIA 风为受保护内置项，不可替换、停用或移除。访客手动选择的皮肤保存在该浏览器，后续实例默认值变更不会覆盖该明确选择；仅自动套用过旧默认值的浏览器会采用最新实例默认值。皮肤包会缓存在浏览器本地；页面启动时会查询实例目录，目录可用且版本更新时拉取新包。若网络不可用，已缓存的版本仍可使用。
@@ -68,7 +70,7 @@ v3 保留安全的标准元素和属性白名单；组件可通过完整页面 s
 }
 ```
 
-`package.ref` 使用已发布 tag 或完整提交 SHA，`path` 指向该 ref 中的 `.wskin` 文件。推荐 tag 一经发布不再移动。`skin.json` 必须与归档清单的 ID、名称、版本、作者、许可证和最低应用版本一致。版本和最低应用版本使用语义化版本；`description` 必须是字符串，可以留空。仓库无需提供 GitHub 令牌，实例从 GitHub 的公开原始文件服务读取；不支持私有仓库、任意下载域名或重定向。
+`package.ref` 使用已发布 tag 或完整提交 SHA，`path` 指向该 ref 中的 `.wskin` 文件。推荐 tag 一经发布不再移动。`skin.json` 必须与归档清单的 ID、版本和最低应用版本一致。商店展示 `skin.json` 中的名称、作者和许可证，安装后的实例皮肤展示归档清单中的值。版本和最低应用版本使用语义化版本；`description` 必须是字符串，可以留空。仓库无需提供 GitHub 令牌，实例从 GitHub 的公开原始文件服务读取；不支持私有仓库、任意下载域名或重定向。
 
 发布步骤：先构建并用客户端和服务端导入器验证最终归档；计算 SHA-256；提交源码、归档、许可证和 `skin.json`；为这个提交创建版本 tag；最后提交中央索引条目。后续更新只需在皮肤仓库发布新版本并更新默认分支的 `skin.json`，无需同步修改中央索引。安装时服务端重新检查索引及元数据，核对摘要并运行普通 `.wskin` 校验；校验失败不替换实例皮肤。同 ID 已安装且版本相同或更新时，不提供覆盖或降级操作。多个管理员同时修改实例皮肤时，过期的安装请求会被拒绝，需刷新后重试。
 
@@ -96,6 +98,8 @@ assets/preview.jpg            # 可选：管理后台显示的预览图，也可
 assets/background.webp        # 可选：页面艺术素材
 assets/brand.woff2            # 可选：自带字体
 components.json               # v3 可选：声明式组件或完整页面 surface
+chrome.json                   # v3/v4 可选：宿主装饰、图标位图与可信控件停靠（见「chrome.json」章节）
+assets/icons/language.png     # v3/v4 可选：工具栏图标位图覆盖素材
 plugins.json                  # v4 必需：插件入口、页面、模式、权限与包内文件
 plugins/<plugin-id>/index.js  # v4 插件代码，目前只校验和缓存
 plugins/<plugin-id>/index.wasm # v4 有界 Wasm 插件入口
@@ -130,6 +134,7 @@ plugins/<plugin-id>/assets/   # v4 插件专属的本地图片或字体素材
 | `version`、`minAppVersion` | 必需，使用语义化版本号，例如 `1.2.0`。 |
 | `entry` | 必需，包内 CSS 文件路径，最多 120 个字符。 |
 | `content` | 可选，包内 JSON 文件路径，最多 120 个字符。 |
+| `chrome` | v3/v4 可选，包内 `chrome.json` 路径，最多 120 个字符；v1/v2 声明该字段会被拒绝。 |
 | `preview` | 可选，包内 PNG、JPG/JPEG、WebP、AVIF 或 GIF 图片路径，最多 120 个字符。 |
 | `description` | 可选，最多 400 个字符。 |
 
@@ -218,11 +223,20 @@ components.json 顶层接受 schemaVersion 1、2 或 3 和 components 数组。s
 }
 ```
 
-当前可选宿主控件 ID：`home.connection-form`、`home.connection-status`、`home.visitor-count`、`home.server-announcement`、`home.social-links`、`home.identity-provider`、`app.skin-switcher`、`app.language-switcher`、`voice.channel-panel`、`voice.member-cards`、`voice.chat-panel`、`voice.audio-controls`、`voice.screen-share-player`、`voice.screen-share-start`、`voice.whisper-controls`、`voice.performance-panel`、`voice.connection-controls`、`voice.disconnect-control`、`voice.server-header`、`voice.server-banner`、`voice.server-switcher`、`voice.channel-tree`。未知控件和同页重复控件会被拒绝；每个控件的状态和业务动作仍由 WebSpeak 内部处理。`home.identity-provider` 是通用身份提供方入口，需用 `options.identityProviderId` 和 `options.identityProviderLabel` 指定稳定提供方标识与显示名；宿主会把点击转交给应用代码的 `registerIdentityProviderAdapter` 分发接口，皮肤只能发起请求、不能注册适配器。当前没有 MyTS 适配器，所以 MyTS 入口仍提示开发中；这不代表已经实现登录认证。schema v3 会检查受保护控件所需权限：音频控件需 `audio.status.read`、`audio.microphone.control` 和 `audio.output.control`；聊天需 `chat.channel.read` 与 `chat.channel.send`；成员卡片始终需 `session.members.read` 和 `session.memberAvatars.read`；schema v3 可为成员卡片设置 `options.memberActions: true`，在非本人卡片上显示可信宿主成员操作入口（包含现有个人音量控件）；也可为 `voice.channel-tree` 设置该选项，在非本人频道树成员行上启用右键菜单；菜单仍由 WebSpeak 宿主处理，皮肤不获得额外动作或数据接口。频道树还可单独设置 `options.memberDragDrop: true`，将非本人成员拖到另一频道行时复用 WebSpeak 现有移动成员操作；悬停和拖入高亮由皮肤样式控制，此选项默认关闭且只适用于频道树。成员卡片或性能卡片可设置 `options.screenShare: false`，同时隐藏共享 UI/指标并免除成员卡片所需的屏幕共享权限；默认成员共享操作仍需屏幕共享读取/控制权限；头像只在可信宿主控件内显示，不暴露给皮肤代码；屏幕共享播放器需 `voice.screenShare.read` 与 `voice.screenShare.control`；悄悄话控件需对应状态读取和控制权限；断开/连接控件需 `voice.disconnect`。既有 v2 包维持旧校验行为，`voice.screen-share-start` 仍像此前一样要求 `voice.screenShare.control`。该控件仅能放在语音页；宿主按钮在可信点击处理器内直接启动屏幕采集，避免异步 Wasm 回调丢失浏览器瞬时用户激活。自定义 UI 可以完全用普通声明式节点搭建，不需要采用这些控件。只显示收藏时可用 `favorites.items` 和 `favorites.switch`；若要将收藏与最近连接放在同一自定义栏，可用 `servers.quickList` 数据与 `quickServers.switch` 动作。服务器目标始终使用本机生成的不透明令牌，不把地址、密码或身份材料交给组件。频道行也可把 `voice.joinChannel` 绑定到双击事件，切房继续走 TeamSpeak 原有权限和密码流程。v3 还提供经独立权限保护的麦克风/扬声器、输出音量、噪声抑制、伴奏、离开状态、悄悄话、断开连接和屏幕共享动作；噪声抑制使用 `audio.toggleNoiseSuppression` 与 `audio.microphone.control`，伴奏使用 `audio.toggleAccompaniment` 与 `audio.output.control`。它们只调用 WebSpeak 已有操作，屏幕采集仍由浏览器或操作系统询问用户。
+当前可选宿主控件 ID：`home.connection-form`、`home.connection-status`、`home.visitor-count`、`home.server-announcement`、`home.social-links`、`home.identity-provider`、`app.skin-switcher`、`app.language-switcher`、`voice.channel-panel`、`voice.member-cards`、`voice.chat-panel`、`voice.audio-controls`、`voice.screen-share-player`、`voice.screen-share-start`、`voice.whisper-controls`、`voice.performance-panel`、`voice.connection-controls`、`voice.disconnect-control`、`voice.plugin-launcher`、`voice.server-header`、`voice.server-banner`、`voice.server-switcher`、`voice.channel-tree`。未知控件和同页重复控件会被拒绝；每个控件的状态和业务动作仍由 WebSpeak 内部处理。`home.identity-provider` 是通用身份提供方入口，需用 `options.identityProviderId` 和 `options.identityProviderLabel` 指定稳定提供方标识与显示名；宿主会把点击转交给应用代码的 `registerIdentityProviderAdapter` 分发接口，皮肤只能发起请求、不能注册适配器。当前没有 MyTS 适配器，所以 MyTS 入口仍提示开发中；这不代表已经实现登录认证。schema v3 会检查受保护控件所需权限：音频控件需 `audio.status.read`、`audio.microphone.control` 和 `audio.output.control`；聊天需 `chat.channel.read` 与 `chat.channel.send`；成员卡片始终需 `session.members.read` 和 `session.memberAvatars.read`；schema v3 可为成员卡片设置 `options.memberActions: true`，在非本人卡片上显示可信宿主成员操作入口（包含现有个人音量控件）；也可为 `voice.channel-tree` 设置该选项，在非本人频道树成员行上启用右键菜单；菜单仍由 WebSpeak 宿主处理，皮肤不获得额外动作或数据接口。频道树还可单独设置 `options.memberDragDrop: true`，将非本人成员拖到另一频道行时复用 WebSpeak 现有移动成员操作；悬停和拖入高亮由皮肤样式控制，此选项默认关闭且只适用于频道树。成员卡片或性能卡片可设置 `options.screenShare: false`，同时隐藏共享 UI/指标并免除成员卡片所需的屏幕共享权限；默认成员共享操作仍需屏幕共享读取/控制权限；头像只在可信宿主控件内显示，不暴露给皮肤代码；屏幕共享播放器需 `voice.screenShare.read` 与 `voice.screenShare.control`；悄悄话控件需对应状态读取和控制权限；断开/连接控件需 `voice.disconnect`。既有 v2 包维持旧校验行为，`voice.screen-share-start` 仍像此前一样要求 `voice.screenShare.control`。该控件仅能放在语音页；宿主按钮在可信点击处理器内直接启动屏幕采集，避免异步 Wasm 回调丢失浏览器瞬时用户激活。自定义 UI 可以完全用普通声明式节点搭建，不需要采用这些控件。只显示收藏时可用 `favorites.items` 和 `favorites.switch`；若要将收藏与最近连接放在同一自定义栏，可用 `servers.quickList` 数据与 `quickServers.switch` 动作。服务器目标始终使用本机生成的不透明令牌，不把地址、密码或身份材料交给组件。频道行也可把 `voice.joinChannel` 绑定到双击事件，切房继续走 TeamSpeak 原有权限和密码流程。v3 还提供经独立权限保护的麦克风/扬声器、输出音量、噪声抑制、伴奏、离开状态、悄悄话、断开连接和屏幕共享动作；噪声抑制使用 `audio.toggleNoiseSuppression` 与 `audio.microphone.control`，伴奏使用 `audio.toggleAccompaniment` 与 `audio.output.control`。它们只调用 WebSpeak 已有操作，屏幕采集仍由浏览器或操作系统询问用户。
+
+从 WebSpeak 0.3.2 起，完整语音布局可以放置宿主小组件 `voice.plugin-launcher`。组件 schema v3 支持 `options.pluginPresentation`，省略时使用 `dialog`。可选 `drawer-below` 在按钮下方展开，或用 `drawer-side` 在侧栏内展开。固定应用排在列表前面，未固定的可用应用仍可搜索。WebSpeak 管理插件授权、可用性与应用窗口，皮肤只声明入口的位置和呈现方式。
+
+```json
+{ "widget": "voice.plugin-launcher", "part": "plugin-launcher", "options": { "pluginPresentation": "drawer-side" } }
+```
+
+皮肤可用 `voice.plugin-launcher`、`voice.plugin-drawer` 和 `voice.plugin-drawer.app` 调整外观。没有放置此组件的完整语音布局会获得默认应用库入口。可为 `home.social-links` 设置 `options.communityLinks: false`，只保留管理控制台入口。
+
 
 首页访客统计使用公开宿主控件 `home.visitor-count`：它展示当前访客序号与累计访客数，文本跟随当前界面语言，并在统计数据尚不可用时隐藏；不需声明权限。该控件复用 WebSpeak 日间首页的同一结构与基础样式，皮肤通过包内 CSS 定位，不需要自建统计逻辑。组件节点可用稳定的 `part` 名称（例如 `visitor-stats`）控制位置；内部 `home.visitors`、`home.visitors.orbit`、`home.visitors.icon`、`home.visitors.label`、`home.visitors.divider`、`home.visitors.total` 和 `home.visitors.spark` 是稳定样式部件。控件只能放在 `home` 页面。
 
-可信语音导航控件包括 `voice.channel-tree`、`voice.server-switcher` 和 `voice.server-header`。频道树要求 `session.channels.read`、`session.members.read`、`session.memberAvatars.read` 与 `session.channel.join`；头像只由宿主读取并在频道树中绘制。它可选 `layout: "server-sidebar"` 展示频道成员并让频道行与成员行分别控制折叠；未指定时保留默认呈现。独立服务器切换器要求 `servers.quickList.read` 与 `servers.quickList.switch`。服务器头部还要求 `session.status.read`，并在同一可信部件中组合服务器身份、状态、频道搜索和快速切换。两种入口都只接收不透明本地标识，点击后复用 WebSpeak 当前连接流程。v3 还可用 `session.invite.copy` 授权 `session.copyInviteLink`，让宿主复制当前公开服务器与频道的邀请链接并排除连接凭据。语音状态投影中的 `serverLabel` 会在看起来像 IP、域名或连接目标时省略，避免把地址显示为服务器名称。
+可信语音导航控件包括 `voice.channel-tree`、`voice.server-switcher` 和 `voice.server-header`。频道树要求 `session.channels.read`、`session.members.read`、`session.memberAvatars.read` 与 `session.channel.join`；头像只由宿主读取并在频道树中绘制。它可选 `layout: "server-sidebar"` 展示频道成员并让频道行与成员行分别控制折叠；未指定时保留默认呈现。独立服务器切换器要求 `servers.quickList.read` 与 `servers.quickList.switch`。服务器头部还要求 `session.status.read`，并在同一可信部件中组合服务器身份、状态、频道搜索和快速切换。两种入口都只接收不透明本地标识，点击后复用 WebSpeak 当前连接流程。v3 还可用 `session.invite.copy` 授权 `session.copyInviteLink`，让宿主打开当前会话的邀请对话框，生成限时票据链接；皮肤不能读取票据或连接凭据。语音状态投影中的 `serverLabel` 会在看起来像 IP、域名或连接目标时省略，避免把地址显示为服务器名称。
 
 示例包见 [KAAK voice 示例](./examples/KAAK-VOICE.md)，其 components.json 使用完整首页与语音工作区 surface，展示收藏服务器、频道树、在线成员、聊天和可信语音控制的组合；[Open Voice Surface](./examples/OPEN-VOICE-SURFACE.md) 保留为通用格式验证脚手架。KAAK 的语音视觉参考来自用户授权进入的前两个语音房间；只记录布局，不保留服务器/房间标识、成员名或聊天内容。组件按本地用户授权后才渲染；权限对每个皮肤版本、页面和组件分别保存，可在宿主权限入口撤销。页面替换时，宿主会额外显示“返回标准界面”和“恢复内置皮肤”入口；拒绝授权或离开 surface 后，普通页面可立即恢复。
 
@@ -287,7 +301,8 @@ widget 的可选 `mount` 只接受这些公开锚点：`home.header.after`、`ho
 
 宿主动作只允许从公开运行时 API 中选择，并在调用时重新核对权限、参数和当前会话：
 
-- `session.copyInviteLink`（`session.invite.copy`）复制不含连接凭据的当前服务器/频道邀请链接。
+- `session.copyInviteLink`（`session.invite.copy`）打开宿主邀请对话框，生成并复制当前服务器/频道的限时票据链接。有效期为 1–43200 分钟；服务器密码及已成功使用的频道密码仅由服务端加密保存和使用，不传给皮肤或受邀浏览器。若本次会话尚未提供所需服务器密码或当前上锁频道密码，由宿主对话框向创建者收集。邀请凭据失效时提示受邀者联系创建者，不要求受邀者补输服务器密码。受邀者只需输入昵称，不能用链接参数覆盖票据绑定的服务器和频道。
+  邀请对话框公开样式部件：`voice.invite.backdrop`、`voice.invite.dialog`、`voice.invite.form`、`voice.invite.create`、`voice.invite.copy`。这些钩子仅用于外观；输入值与票据不进入皮肤数据投影。
 - `voice.joinChannel`（`session.channel.join`）仅请求加入当前公开可见的频道，继续使用宿主的频道密码和权限流程。
 - `favorites.switch`（`favorites.switch`）与 `quickServers.switch`（`servers.quickList.switch`）使用不透明令牌选择本机已有目标，并复用宿主连接流程。
 - `chat.sendMessage`（`chat.channel.send`）只向当前公开文字频道发送消息，不包括私聊。
@@ -387,12 +402,14 @@ Wasm 每轮最多读取一次输入并提交一个 UI 输出；首版宿主动�
 | --- | --- |
 | 通用 | `app`、`app.toast`、`control`、`skin.trigger`、`skin.menu`、`skin.option`、`language.trigger`、`language.menu`、`language.option` |
 | 首页 | `home`、`home.header`、`home.brand`、`home.header-tools`、`home.gateway-status`、`home.content`、`home.hero`、`home.hero.eyebrow`、`home.hero.title`、`home.hero.description`、`home.features`、`home.feature`、`home.visitors`、`home.visitors.orbit`、`home.visitors.icon`、`home.visitors.label`、`home.visitors.divider`、`home.visitors.total`、`home.visitors.spark`、`home.join-card`、`home.join-card.waveform`、`home.join-card.sonar`、`home.join-title`、`home.join-description`、`home.notice`、`home.form`、`home.server-target`、`home.field-label`、`home.field`、`home.relay-choice`、`home.relay-choice.copy`、`home.server-history`、`home.server-history.group`、`home.server-history.item`、`home.server-history.select`、`home.server-history.favorite-toggle`、`home.favorite-toggle`、`home.identity`、`home.identity-actions`、`home.identity-provider.button`、`home.identity-provider.label`、`home.identity-import.open`、`home.identity-export.button`、`home.identity-import-dialog`、`home.identity-import.header`、`home.identity-import.close`、`home.identity-import.textarea`、`home.identity-import.drop-zone`、`home.identity-import.file-button`、`home.identity-import.error`、`home.identity-import.security`、`home.identity-import.footer`、`home.identity-import.cancel`、`home.identity-import.submit`、`home.server-announcement`、`home.server-announcement.title`、`home.server-announcement.body`、`home.social-links`、`home.connection-status`、`home.connect`、`home.security-note`、`home.footer`、`home.community-dialog` |
-| 语音工作区 | `voice.shell`、`voice.workspace`、`voice.header`、`voice.header-actions`、`voice.breadcrumbs`、`voice.performance`、`voice.performance.panel`、`voice.performance.route`、`voice.performance.metrics`、`voice.performance.status`、`voice.performance.webrtc-stats`、`voice.connection-status`、`voice.audio-status`、`voice.poke`、`voice.scroll`、`voice.content`、`voice.activity`、`voice.activity.artwork`、`voice.activity-heading`、`voice.screen-share-error`、`voice.members`、`voice.members.empty`、`voice.member`、`voice.member.action-trigger`、`voice.member.avatar-wrap`、`voice.member.avatar`、`voice.member.mic-status`、`voice.member.name`、`voice.member.status`、`voice.member.live-indicator`、`voice.member.stop-share`、`voice.member.share-actions`、`voice.member-panel`、`voice.member-panel.heading`、`voice.member-panel.search`、`voice.member-panel.channels`、`voice.channel-group`、`voice.channel-group.heading`、`voice.channel-group.members`、`voice.member-row`、`voice.member-row.avatar`、`voice.member-row.copy`、`voice.member-row.flags`、`voice.member-row.volume`、`voice.whisper-strip`、`voice.audio-dock`、`voice.audio-dock.microphone`、`voice.audio-dock.microphone-panel`、`voice.audio-dock.output`、`voice.audio-dock.output-panel`、`voice.audio-settings`、`voice.audio-settings.device-select`、`voice.audio-settings.device-select-trigger`、`voice.audio-settings.device-select-chevron`、`voice.audio-settings.device-select-menu`、`voice.audio-settings.device-select-option`、`voice.mobile-more`、`voice.mobile-nav` |
+| 语音工作区 | `voice.shell`、`voice.workspace`、`voice.header`、`voice.header-actions`、`voice.plugin-toolbar`、`voice.plugin-launcher`、`voice.plugin-drawer`、`voice.plugin-drawer.app`、`voice.breadcrumbs`、`voice.performance`、`voice.performance.panel`、`voice.performance.route`、`voice.performance.metrics`、`voice.performance.status`、`voice.performance.webrtc-stats`、`voice.connection-status`、`voice.audio-status`、`voice.poke`、`voice.scroll`、`voice.content`、`voice.activity`、`voice.activity.artwork`、`voice.activity-heading`、`voice.screen-share-error`、`voice.members`、`voice.members.empty`、`voice.member`、`voice.member.action-trigger`、`voice.member.avatar-wrap`、`voice.member.avatar`、`voice.member.mic-status`、`voice.member.name`、`voice.member.status`、`voice.member.live-indicator`、`voice.member.stop-share`、`voice.member.share-actions`、`voice.member-panel`、`voice.member-panel.heading`、`voice.member-panel.search`、`voice.member-panel.channels`、`voice.channel-group`、`voice.channel-group.heading`、`voice.channel-group.members`、`voice.member-row`、`voice.member-row.avatar`、`voice.member-row.copy`、`voice.member-row.flags`、`voice.member-row.volume`、`voice.whisper-strip`、`voice.audio-dock`、`voice.audio-dock.microphone`、`voice.audio-dock.microphone-panel`、`voice.audio-dock.output`、`voice.audio-dock.output-panel`、`voice.audio-settings`、`voice.audio-settings.device-select`、`voice.audio-settings.device-select-trigger`、`voice.audio-settings.device-select-chevron`、`voice.audio-settings.device-select-menu`、`voice.audio-settings.device-select-option`、`voice.mobile-more`、`voice.mobile-nav` |
 | KOOK 频道树与服务器切换 | `voice.server-switcher`、`voice.server-switcher.trigger`、`voice.server-switcher.menu`、`voice.server-switcher.item`、`voice.server-switcher.icon`、`voice.server-switcher.label`、`voice.server-switcher.current`、`voice.server-switcher.empty`、`voice.channel-tree.list`、`voice.channel-tree.empty`、`voice.channel-tree.node`、`voice.channel-tree.line`、`voice.channel-tree.expander`、`voice.channel-tree.row`、`voice.channel-tree.icon`、`voice.channel-tree.join-hint`、`voice.channel-tree.name`、`voice.channel-tree.count`、`voice.channel-tree.branch`、`voice.channel-tree.member`、`voice.channel-tree.avatar`、`voice.channel-tree.member-name`、`voice.channel-tree.member-muted`、`voice.channel-tree.member-screen-share`、`voice.channel-tree.member-speaking`、`voice.channel-tree.member-away` |
 | 快速服务器 | `voice.favorite-servers.rail`、`voice.favorite-servers.rail.list`、`voice.favorite-servers.rail.item`、`voice.favorite-servers.server`、`voice.favorite-servers.avatar`、`voice.favorite-servers.tooltip`、`voice.favorite-servers.favorite-toggle`、`voice.favorite-servers.add`、`voice.favorite-servers.strip`、`voice.favorite-servers.strip.item`、`voice.favorite-servers.strip.server`、`voice.favorite-servers.strip.favorite-toggle`、`voice.favorite-servers.strip.add`、`voice.favorite-servers.switch-status`、`voice.favorite-servers.current-toggle`、`voice.favorite-servers.dialog-backdrop`、`voice.favorite-servers.dialog`、`voice.favorite-servers.dialog.header`、`voice.favorite-servers.dialog.close`、`voice.favorite-servers.dialog.form`、`voice.favorite-servers.dialog.field`、`voice.favorite-servers.dialog.input`、`voice.favorite-servers.dialog.target`、`voice.favorite-servers.dialog.hint`、`voice.favorite-servers.dialog.actions`、`voice.favorite-servers.dialog.cancel`、`voice.favorite-servers.dialog.submit` |
 | 聊天与菜单 | `voice.chat`、`voice.chat.tabs`、`voice.chat.tab`、`voice.chat.heading`、`voice.chat.messages`、`voice.chat.event`、`voice.chat.message`、`voice.chat.message-avatar`、`voice.chat.message-body`、`voice.chat.message-bubble`、`voice.chat.empty`、`voice.chat.composer`、`voice.chat.status`、`voice.context-menu-backdrop`、`voice.context-menu`、`voice.context-menu.header`、`voice.context-menu.move-submenu` |
 | 屏幕共享 | `voice.screen-share-settings`、`voice.screen-share-settings.heading`、`voice.screen-share-settings.fields`、`voice.screen-share-settings.note`、`voice.screen-share-settings.actions`、`voice.screen-player`、`voice.screen-player.stage`、`voice.screen-player.video`、`voice.screen-player.placeholder`、`voice.screen-player.exit`、`voice.screen-player.viewers`、`voice.screen-player.viewer-avatar`、`voice.screen-player.live`、`voice.screen-player.source`、`voice.screen-player.controls`、`voice.screen-player.volume`、`voice.screen-player.fullscreen` |
 | `/demo` 演示页 | `demo.header`、`demo.brand`、`demo.header-tools`、`demo.badge`、`demo.skin-switcher`、`demo.language-switcher`、`demo.home-link`、`demo.reconnect`、`demo.reconnect.restore`、`demo.layout`、`demo.channels`、`demo.channels.heading`、`demo.channel`、`demo.channel.select`、`demo.channel.members`、`demo.main`、`demo.hero`、`demo.live`、`demo.hero.title`、`demo.hero.description`、`demo.hero.online`、`demo.wave`、`demo.voice-heading`、`demo.voice-grid`、`demo.voice-card`、`demo.avatar`、`demo.member-name`、`demo.member-status`、`demo.chat.heading`、`demo.chat.tabs`、`demo.chat.tab`、`demo.chat.messages`、`demo.chat.message`、`demo.chat.empty`、`demo.chat.composer`、`demo.chat.input`、`demo.chat.send`、`demo.actions`、`demo.actions.heading`、`demo.action.speaking`、`demo.action.poke`、`demo.action.reconnect`、`demo.note`、`demo.user`、`demo.poke-notification`、`demo.poke.dismiss` |
+| 宿主外壳（皮肤根之外 / 宿主固定绘制） | 可主题化：`host.plugins.launcher`、`host.plugins.overlay`、`host.watermark`、`host.hint`、`host.voice-status-decoration`；`host.recovery`（可经 `chrome.json#slots` 以胶囊或 `mode: "toolbar"` 的宿主按钮停靠，并可用 `--skin-recovery-*` / `--skin-host-*` 以及 `--skin-recovery-toolbar-*` / `--skin-host-toolbar-*` 令牌换肤）/ `host.permission` 与 `app.skin-load-recovery`（无 CSS 钩子；分别用 `--skin-permission-*` / `--skin-load-recovery-*` 令牌换肤，见下文）；`skin.library` 是皮肤菜单里的应用库入口 |
+| 首页页脚拆分 | `home.footer`（容器，不可隐藏）、`home.footer.decoration`（装饰文案，可隐藏）、`home.footer.clear`（必要链接，受保护） |
 
 `voice.member.avatar` 是语音活动区头像；`voice.member.mic-status` 在成员麦克风静音时显示，状态值为 `muted`；`voice.member.action-trigger` 是打开宿主成员操作菜单的按钮，由成员卡片小组件的 `options.memberActions` 控制；`voice.member-row.avatar` 是右侧成员树头像。语音成员列表的动态项提供 `.ws-voice-member-enter-active`、`.ws-voice-member-leave-active`、`.ws-voice-member-enter-from`、`.ws-voice-member-leave-to` 和 `.ws-voice-member-move` 动效钩子，可分别设置加入、离开和排序变化的过渡。状态属性还会使用 `current`、`drag-over`、`dragging`、`self`、`events-empty` 和 `messages-empty`。当前根节点以及屏幕共享播放器、弹窗、菜单都属于同一皮肤作用域。
 
@@ -413,6 +430,336 @@ Wasm 每轮最多读取一次输入并提交一个 UI 输出；首版宿主动�
   background-image: linear-gradient(110deg, #efffff, #c8f3f2);
 }
 ```
+
+### 宿主外壳主题化（v3 / v4 开放皮肤）
+
+应用库窗口、水印、非关键提示与空状态装饰绘制在皮肤根之外；插件入口保留在语音工作区顶部工具栏。宿主提供第二个文档级作用域来主题化这些部件：
+
+- 皮肤激活时，宿主在 `documentElement` 上设置 `data-ws-host-skin="<皮肤 ID>"`；停用或回退到内置皮肤时立即移除。
+- 编译 `skin.css` 时，**只**命中下列宿主部件的单个选择器会被限定到 `:root[data-ws-host-skin="<皮肤 ID>"] …`，其余规则仍限定到 `.ws-skin-root[data-ws-skin="…"]`。宿主部件的选择器必须**以可主题化的 `[data-ws-part="host.…"]` 开头**，不能把 `:root`、`html`、`body` 或 `*:has(…)` 作为规则主体；`:root:has([data-ws-part="host.watermark"])` 一类写法会被拒绝。皮肤作者不能自己写 `html`、`body`、`data-ws-host-skin`、`data-ws-route`、`data-theme` 或 `data-ws-skin` 选择器，也不能在同一选择器里混用宿主部件与页面部件；宿主部件只对 schema v3/v4 开放皮肤生效。
+- 宿主外壳的布局与层级：应用库外壳 `host.plugins.overlay` 仍由 WebSpeak 拥有——皮肤可改颜色、边框、圆角、阴影和素材，但不能用 `position`、`inset`、`z-index`、`transform`、尺寸等把它或其子元素变成全屏遮罩。装饰性宿主部件（`host.watermark`、`host.hint`、`host.voice-status-decoration`、`host.plugins.launcher`）可以被重定位、改变尺寸和动画化；恢复路径不依赖它们。
+- 自定义变量仍必须使用 `--skin-` 前缀（不能覆盖宿主内部令牌），`@import`、脚本、`expression()`、`javascript:` 等仍被拒绝。
+- 皮肤根作用域只在根内部向下生效。编译器会拒绝任何以 `:root` 开头、紧跟兄弟组合符（`+` / `~`）的选择器，例如 `:root ~ *`、`:root ~ [data-ws-host-layer]` 或 `:root:hover + div`；这类规则会被改写为皮肤根的兄弟选择器，从而够到 body 上的宿主层。`:root [data-ws-part="home.header"]`、`:root > [data-ws-part=…]` 这类后代/子代写法仍然可用。
+- 宿主自有层的属性 `data-ws-host-layer`、`data-ws-host-recovery`、`data-ws-host-recovery-toolbar`、`data-ws-host-layer-content` 与 `data-ws-recovery-action` **不是皮肤钩子**：它们不在公开部件表中，编译器会按名称拒绝引用它们的皮肤选择器（包括 `:root [data-ws-host-layer]`、`:root [data-ws-part="home.header"] [data-ws-host-recovery-toolbar]` 这类带公开钩子的混合写法）。
+- 无 Popover API 或顶层提升被拒绝时，恢复胶囊会退回固定宿主层并使用 32 位最大 `z-index: 2147483647`。宿主层在 `#app` 之后追加到 `document.body`；与树内皮肤层同为最大层级时，后绘制的宿主层仍在上面。顶层（top layer）路径的 `showPopover()` / `showModal()` 仍高于两者。
+
+可主题化的宿主部件：
+
+| 部件 | 内容 |
+| --- | --- |
+| `host.plugins.launcher` | 语音工作区顶部的插件按钮（颜色、尺寸、圆角、背景图均可改；也可声明式隐藏） |
+| `host.plugins.overlay` | 应用库浮层窗口外壳；**不含**权限对话框里的批准/拒绝（`host.permission`） |
+| `host.watermark` | 页面大淡 WebSpeak 品牌水印 |
+| `host.hint` | 非关键提示文案（「音频控制始终保留…」一类） |
+| `host.voice-status-decoration` | 右栏空的 Voice status 装饰条；与必要状态 `voice.connection-status`、`voice.audio-status` 完全分开 |
+
+### 恢复入口与授权对话框：结构上不可被皮肤触及
+
+`host.recovery`（恢复入口）与 `host.permission`（授权对话框）是可信宿主控件。它们**不是**可供皮肤选择或直接改写的 CSS 钩子；当前客户端把两者渲染在 `Teleport` 到 `body` 的宿主层里，该层满足下面三条，编译后的皮肤 CSS 无法命中、遮挡或禁用它们。皮肤可以通过下文「受保护控件的主题化」中的受控令牌让它们融入外观，`host.recovery` 还可以通过 `chrome.json#slots` 停靠到皮肤布局，或声明 `mode: "toolbar"` 后以无胶囊壳的宿主按钮并入皮肤顶栏（见下文「工具栏模式」）：
+
+1. **闭合 Shadow DOM**：内容位于 `attachShadow({ mode: "closed" })` 的根内。作者 CSS（无论影子根开或闭）不能跨越 shadow 边界；宿主层元素本身也不带任何 `data-ws-part`，因此连文档级宿主作用域（`:root[data-ws-host-skin="…"] [data-ws-part="host.…"]`）也匹配不到。
+2. **顶层（top layer）**：恢复入口是 `popover="manual"`，授权对话框是 `<dialog>` + `showModal()`。顶层绘制高于所有普通层叠上下文，包括皮肤把某个公开部件写成 `position: fixed; inset: 0; z-index: 2147483647` 的全屏层。
+3. **不依赖可主题化浮层**：恢复面板的「使用内置皮肤」直接重置到内置 Day/Night 皮肤，不经过 `host.plugins.overlay`；即使皮肤把该浮层写成 `display: none !important` 或 `pointer-events: none`，重置仍然生效。「应用库」按钮只是一条便利路径，会走常规应用库浮层，因此不是兜底路径。
+
+**显示规则**：只要当前是第三方（非内置/非官方）皮肤，恢复入口就作为小型常驻胶囊显示在左下角（皮肤可通过下文的 `chrome.json#slots` 申请停靠到自己的锚点，或用 `mode: "toolbar"` 改成宿主顶栏按钮）；它不是水印或装饰条，官方 Day、Night、ILLUSIA 与 KAAK 皮肤不会自动出现它。对内置/官方皮肤，它只在 `host.plugins.launcher` 被实例配置或 `chrome.json` 声明隐藏、或宿主在已连接状态下检测到启动器被 CSS 隐藏/移出视口/不可点击时作为兜底出现。
+
+**键盘快捷键**：第三方皮肤被允许时，`Ctrl+Alt+Shift+R`（macOS 为 `⌘+⌥+⇧+R`）随时把同一宿主层恢复入口召唤到顶层并聚焦第一个按钮；无论胶囊是停靠、浮动还是被 `mode: "toolbar"` 替换，快捷键都会临时隐藏工具栏并显示完整胶囊。macOS 上 ⌥ 会把字母键变成派生字符（美式为 `®`），宿主同时按物理键码 `KeyR` 判定，所以该组合键仍然生效。它不与 WebSpeak 现有快捷键或浏览器常用快捷键冲突。监听器运行在捕获阶段，皮肤或插件脚本提前调用 `preventDefault()` 不会吞掉该组合键。
+
+`host.recovery` 与 `host.permission` 这两个名称仅保留为文档/布局元数据中的概念标识，**不对应可被皮肤命中的 DOM 钩子**。当前客户端没有渲染 `host.permission` 元素；授权界面由宿主自己的 `InstanceAuthorization` 对话框绘制，它和恢复胶囊一样位于闭合 Shadow DOM 的顶层。皮肤加载失败的横幅保留 `app.skin-load-recovery` 部件标识（「切换到内置皮肤」），它同样运行在闭合 Shadow DOM 宿主层中。三者都只能通过受保护控件令牌间接换肤，编译后的皮肤 CSS 无法命中或改写它们。`skin.library` 是皮肤菜单里的应用库快捷入口，可作辅助路径，但**不是**兜底。
+
+恢复入口的宿主层与授权对话框的宿主层各自独立；两者都不与装饰同父，因此 `[data-ws-part="host.watermark"] ~ *` 一类兄弟选择器也碰不到它们。
+
+#### 将恢复入口停靠到皮肤布局（`chrome.json#slots`）
+
+第三方皮肤可以在 `chrome.json` 中用 `slots` 声明一个自己已经拥有的布局锚点，让恢复入口停靠在皮肤界面里，而不是固定盖在左下角。默认仍是带胶囊壳的恢复胶囊；显式写 `mode: "toolbar"` 时改为无胶囊壳的宿主按钮，可直接并入皮肤顶栏。两种形态都是宿主控件：皮肤只提供锚点部件名和视觉令牌，无法取得它们的 DOM、点击处理或 CSS 选择器；未知的 `data-ws-*` 属性仍由生成界面拒绝。内置/官方皮肤没有 `chrome.json`，行为完全不变。
+
+```json
+"slots": {
+  "host.recovery": { "anchor": "voice.audio-dock", "align": "start", "compact": true }
+}
+```
+
+| 字段 | 规则 |
+| --- | --- |
+| 键名 | `host.recovery` 表示整组恢复入口（胶囊或 toolbar 组合）；`host.recovery.built-in` 与 `host.recovery.library` 表示两个独立按钮，只接受 toolbar 形态。同一份 `chrome.json` 只能二选一：声明了 `host.recovery` 就不能再声明独立按钮键，反之亦然。未知键或未开放控件会被拒绝，错误码为 `SKIN_CHROME_SLOT_INVALID`。 |
+| `anchor` | 必填，必须是 `.ws-skin-root` 内已存在的 `data-ws-part` 名称，或 1–8 个候选名称组成的数组（按页面/组件变体排列，重复项自动去重）；宿主按顺序取第一个可见匹配，因此同一份声明可同时覆盖首页和语音页。每个候选名最长 240 字符，不能是 `host.*`，也不能是任何可信宿主部件（如 `app`、`voice.connection-status`、`auth.password.*`）。锚点不存在、`display:none`、`visibility:hidden`、完全透明、被裁剪、尺寸过小或大部分移出视口时都会回退。 |
+| `align` | 可选，`start`、`center` 或 `end`，默认 `end`；控件在锚点矩形内按此水平对齐，并垂直居中。 |
+| `compact` | 可选布尔值；为 `true` 时停靠后的胶囊折叠为 ◈ 标记，悬停或聚焦后展开。仅胶囊模式可用；`mode: "toolbar"` 与 `compact: true` 同时出现会被拒绝。 |
+| `mode` | 可选，`"capsule"` 或 `"toolbar"`。`host.recovery` 省略时保持历史默认 `"capsule"`（旧皮肤无需改动）；`host.recovery.built-in` / `host.recovery.library` 省略时为 `"toolbar"`，且显式写 `"capsule"` 会被拒绝。模式必须显式声明，宿主不会从 `compact` 或其他字段推断。 |
+| `appearance` | 可选，`"label"`（默认）、`"icon"` 或 `"icon-and-label"`，只接受 toolbar 模式。`label` 保持旧文字按钮；`icon` 使用宿主 16px 图标、24px 宽按钮和零内边距；`icon-and-label` 同时显示图标和本地化文字。三种形态都保留 `aria-label` / `title`。胶囊只接受 `label`；未知值或胶囊中的图标形态会以 `SKIN_CHROME_SLOT_INVALID` 拒绝。 |
+
+`anchor` 写的是宿主渲染后的完整部件名，而不是组件 id：
+
+- v3 `components.json` 组件根：`skin.<page>.<componentId>`。
+- v3 组件中带 `part` 的节点：`skin.<page>.<componentId>.part-<part>`；按钮、链接、输入、`role="button"` 或绑定了用户事件的可交互节点会渲染为 `skin.<page>.<componentId>.control-part-<part>`。推荐在 surface 里放一个专门的非交互空节点并设置稳定的 `part`（例如 `skin.voice.harbor-dock.part-anchor`），避免名称随交互语义变化。
+- v4 运行时插件生成的节点：`skin.<page>.runtime_plugin_<pluginId>__<componentId>.part-<part>`（同样有 `control-` 变体）。插件 UI 与 `data-ws-skin-mount` 挂载点都位于 `.ws-skin-root` 内，因此也能作为锚点。
+
+**这不是编译期限制。** `skin.css` 校验器不会因为是否声明 `slots` 而改变，也不会生成额外的隐藏或定位规则；停靠完全由宿主运行时完成。胶囊或 toolbar 按钮位于顶层，会挡住它下面的一切，因此宿主还会检查控件的占位（按观察到的最大尺寸计算，紧凑模式展开后的宽度也算在内）是否压到了可见的受保护控件（`PROTECTED_PART_IDS`，例如 `voice.audio-dock.microphone`、`voice.audio-dock.output`、`home.footer.clear`、`voice.connection-status.reconnect`）；锚点的祖先容器（如包住专用锚点的 `voice.audio-dock`）不算，锚点自身只有在它是或包含可交互控件时才算。压到时同样回退。示例 `host-chrome-demo` 因此把胶囊靠 `start` 对齐在音频栏左侧的说明文字上，避开右侧的麦克风/输出按钮。锚点一旦不可用，胶囊立即回到默认左下角（仍在闭合 Shadow DOM 和顶层，皮肤无法遮挡或隐藏）。为避免闪烁，回退后需要连续 2 次检查都通过才会重新停靠；停靠期间约每 400 ms 复查一次，浮动态保持原来的 1 s 节奏。窗口缩放、滚动和锚点/胶囊尺寸变化都会触发复查。
+
+**浮动位置的运行时避让。** 没有停靠（未声明 `slots`，或锚点回退）时，恢复胶囊默认在左下角；宿主约每 400 ms（以及每次点击后约 150 ms）检查一次它是否盖住了皮肤里可见、处于最上层的可交互控件（按钮、链接、输入框、`[tabindex]` 自定义按钮、iframe 等；禁用的“发送”按钮也算，透明度为 0 的不算；受保护部件权重最高，其次是打开的对话框/底部弹层里的控件；只因位于皮肤根 `app` 之内的普通按钮不算受保护）。盖住时，胶囊会换到左下、右下、左上、右上、左中、右中、底部居中、顶部居中里遮挡最少的位置，但不会换到鼠标最后所在的位置或当前聚焦的控件上；只有收起能至少让出一个控件时，才收成只显示 ◈ 的紧凑形态（悬停、聚焦或点按展开）。鼠标悬停（触屏上不算残留的悬停）或焦点在胶囊内时不会移动。为避免闪动：遮挡要持续约 250 ms 才移动，两次移动至少相隔 1 s，10 s 内移动超过 6 次就停在默认角落 10 s（期间若默认角落盖住了控件，最多再挪开一次，之后保持不动）；判断某个控件是否被盖住时会“看穿”短暂出现的提示条（`app.toast`）和另一个宿主浮动控件，提示条暂时挡住的控件仍按存在计算，不会因此把那个角落误判为空闲；同一页面内，当前位置不遮挡时不会为了回到默认角落而移动（默认角落“看起来空”可能只是被模态对话框的遮罩或提示条暂时挡住）；进入或离开语音页、切换皮肤时，宿主会在约 1.5 s 内跳过确认等待和最短间隔、连续复查几次，并在默认角落和当前位置都空闲（鼠标也不在那里）时回到默认角落，免得为上一屏选的位置盖住下一屏新出现的控件。位置计算和 CSS 一样计入 `env(safe-area-inset-*)`（刘海屏、底部手势条）。宿主自带的应用库悬浮按钮（皮肤没有提供 `voice.plugin-launcher` 挂载点时出现在右下角）使用同一套避让，两者也互相避开。这同样只是运行时行为，不新增任何 `skin.css` 编译期限制；皮肤作者无需为它做任何事，但如果希望胶囊固定在设计好的位置，仍建议用 `slots` 停靠。
+
+**样式令牌**：皮肤可在皮肤根（`:root`）、锚点或锚点的祖先上设置下列普通 `--skin-*` 变量；宿主从锚点（存在时）或活动皮肤根的计算样式读取、校验，再写入闭合 Shadow DOM 内部的宿主变量。没有声明 `slots` 的皮肤也能用这些令牌给浮动态胶囊换肤；锚点仍在 DOM 中时，停靠态和浮动态都会继续使用这些令牌；锚点被移除或隐藏时，宿主读取皮肤根上可继承的值，否则使用默认值。每个 `--skin-recovery-*` 都有全局回退 `--skin-host-<同名>`，`--skin-recovery-*` 优先；只有颜色对比度不达标时整组颜色才回退到宿主默认值。声明了插槽但没写颜色令牌时，胶囊使用不透明的宿主默认色（白底），而不是无插槽时的半透明底。这些胶囊令牌也是 toolbar 颜色的最终回退；toolbar 的圆角、内边距、高度和阴影使用下一节自己的默认值，不会继承胶囊的 999px 圆角或浮动阴影。
+
+| 令牌 | 规则 |
+| --- | --- |
+| `--skin-recovery-accent` | 强调色，用于紧凑模式焦点框和「使用内置皮肤」按钮的边框。与背景的对比度必须 ≥ 3，否则整组颜色回退。该按钮自身固定为浅色底 `#fff7ed`，如果强调色在这块浅底上对比度不足 3，只有这个按钮的边框改用宿主默认 `#b45309`，其余位置仍用皮肤强调色。 |
+| `--skin-recovery-background` | 胶囊和按钮背景。宿主强制不透明（alpha 视为 1）。 |
+| `--skin-recovery-foreground` | 文字色。与背景的对比度必须 ≥ 4.5。 |
+| `--skin-recovery-border` | 胶囊和普通按钮的边框色。与背景的对比度必须 ≥ 3，否则使用宿主默认边框；不影响固定浅色底的「使用内置皮肤」按钮。 |
+| `--skin-recovery-radius` | 圆角，只接受 px 长度并限制在 0–999；其他值使用宿主默认 999px。 |
+| `--skin-recovery-font` | 字体族列表，只允许字母、数字、空格、逗号、引号和连字符，最长 120 字符；列表中只要出现皮肤用 `@font-face` 注册的字体就整项忽略（只认系统已安装字体和通用族名）；其他值使用宿主默认字体。 |
+| `--skin-recovery-size` | `small`（默认）、`medium` 或 `large`。宿主映射为固定指标：按钮最小命中高度 28 / 32 / 36 px，最小字号 11 / 12 / 13 px；皮肤不能把这些值降到宿主下限以下。 |
+
+颜色建议使用 `#rgb`、`#rrggbb`、`rgb()` 或 `rgba()`；宿主通过影子根内的探针元素让浏览器解析颜色，再按 WCAG 相对亮度检查对比度。无效、缺失或无法解析的值使用宿主默认颜色（强调色 `#b45309`、背景 `#ffffff`、文字 `#31524f`）。
+
+**紧凑模式**：`compact: true` 且成功停靠时，胶囊只显示 ◈ 标记；标记本身达到当前尺寸档位的最小命中区域，区域保留可访问名称，鼠标悬停、键盘聚焦或点按/轻触 ◈ 时展开为完整按钮；点按展开会保持到焦点离开胶囊、在胶囊外按下指针或按 Escape。新皮肤激活后、胶囊首次成功停靠起的约 5 秒内始终显示完整胶囊（从停靠时刻开始计时，皮肤加载慢也不会提前收起），避免用户找不到恢复入口；用快捷键召唤时也始终完整显示。展开/收起不使用动画，`prefers-reduced-motion` 下同样没有过渡。
+
+**键盘快捷键**：`Ctrl+Alt+Shift+R`（macOS 为 `⌘+⌥+⇧+R`）在停靠、浮动态和紧凑模式下行为一致：显示完整胶囊并聚焦第一个按钮，焦点离开胶囊后紧凑模式重新生效；它仍在捕获阶段处理，皮肤或插件的 `preventDefault()` 无法吞掉。
+
+#### 工具栏模式：把恢复按钮并进皮肤顶栏（`mode: "toolbar"`）
+
+默认的恢复入口是带胶囊壳的浮动/停靠胶囊。若皮肤顶栏已有自己的按钮风格，可以在 `chrome.json` 中显式声明 `mode: "toolbar"`，让宿主在锚点位置绘制**无胶囊壳的真实宿主按钮**。按钮仍由宿主创建、标注、聚焦和点击，位于闭合 Shadow DOM 的顶层；皮肤只提供锚点、`appearance` 形态声明和 `--skin-recovery-toolbar-*` 令牌，不能替换宿主图标、文案、顺序、点击处理或取得 DOM。`.ws-host-toolbar`、`data-ws-host-recovery-toolbar` 与 `data-ws-recovery-action` 都不是公开钩子，皮肤选择器引用它们会被拒绝。
+
+两种声明方式互斥，同一份 `chrome.json` 只能选一种：
+
+**组合式**（两个动作共用一个锚点，并排成一组，顺序为先「使用内置皮肤」、后「应用库」）：
+
+```json
+"slots": {
+  "host.recovery": {
+    "mode": "toolbar",
+    "appearance": "icon",
+    "anchor": ["home.header", "voice.header"],
+    "align": "end"
+  }
+}
+```
+
+**独立式**（每个动作有自己的锚点，可放在顶栏两侧或不同部件上）：
+
+```json
+"slots": {
+  "host.recovery.built-in": {
+    "mode": "toolbar",
+    "appearance": "icon-and-label",
+    "anchor": ["home.header-tools", "voice.header-actions"],
+    "align": "end"
+  },
+  "host.recovery.library": {
+    "mode": "toolbar",
+    "appearance": "icon",
+    "anchor": ["home.header-tools", "voice.header-actions"],
+    "align": "start"
+  }
+}
+```
+
+上面只是示意：两个独立按钮若使用同一锚点，应选不同的 `align` 或不同锚点，否则会互相覆盖。
+
+规则：
+
+- `mode` 省略时，`host.recovery` 仍是 `capsule`，旧皮肤行为不变；独立按钮键省略时是 `toolbar`，显式写 `capsule` 会被拒绝。模式必须显式声明，宿主不会从 `compact` 或其他字段推断。
+- `compact` 只适用于胶囊；toolbar 配 `compact` 会被拒绝。toolbar 不会折叠成 ◈；`appearance` 省略时仍显示完整文字按钮。
+- `appearance: "icon"` 只改变 toolbar 的可见内容，不移除按钮的可访问名称。宿主图标为内联 SVG，`aria-hidden="true"`；按钮保留当前语言的 `aria-label`，`title` 仍说明动作/快捷键。`icon-and-label` 同时显示图标和文字。快捷键与失败回退始终使用完整文字胶囊，不受 toolbar 外观影响。
+- 组合式下「应用库」按钮只在应用库可用（已连接且插件会话就绪）时渲染；「使用内置皮肤」始终渲染。
+- 独立式下每个动作独立停靠：一个锚点失效只把该动作放回浮动胶囊，另一个仍留在工具栏；两个都失效时显示完整浮动胶囊。toolbar 模式下的胶囊永不折叠，因为它是兜底入口而不是设计目标。
+- 回退、抗抖动和复查节奏与胶囊相同：锚点失效立即回退；恢复后需连续 2 次检查通过才重新停靠；停靠时约 400 ms 复查，浮动时约 1 s。
+- 锚点候选数组按顺序取第一个可见项；页面切换、皮肤重载或锚点显隐后会重新解析，不要求重新绑定。
+- 快捷键 `Ctrl+Alt+Shift+R` / `⌘+⌥+⇧+R` 会隐藏工具栏并召唤完整胶囊；关闭（Escape 或焦点离开）后，锚点仍有效的 toolbar 自动恢复。快捷键仍在捕获阶段处理。
+- 按钮的最小命中高度、可见图标/文字、焦点环和指针/键盘操作都由宿主保证；皮肤不能通过选择器隐藏 toolbar、移除可访问名称或把按钮变成零尺寸。`appearance` 只能选择宿主提供的三种形态。
+
+**应用库去重**：只要皮肤声明了 toolbar 形式的恢复入口（组合式的 `host.recovery`，或独立式的 `host.recovery.library`），并且应用库可用，宿主就把工具栏里的「应用库」按钮当作该页唯一的应用库入口，并隐藏普通的 `host.plugins.launcher`。即使锚点失效、入口退回浮动胶囊，启动器仍保持隐藏（胶囊继续提供应用库按钮），避免同一页出现两个入口；应用库不可用时启动器照常显示，工具栏也不渲染该按钮。这个去重只影响 toolbar 声明，不改变普通胶囊皮肤或内置皮肤。
+
+**工具栏令牌**：皮肤在皮肤根、锚点或锚点祖先上声明下列普通变量；宿主从每个按钮当前锚点的计算样式读取、校验，再写入闭合 Shadow DOM。每个 `--skin-recovery-toolbar-*` 都有全局回退 `--skin-host-toolbar-*`，前者优先。组合式和独立式按钮共用同一组变量名；由于值按锚点继承，不同页面或不同锚点可以给同一变量不同的值。
+
+| 令牌 | 默认与规则 |
+| --- | --- |
+| `--skin-recovery-toolbar-background` | 按钮背景。省略时沿用已解析的胶囊底色（`--skin-recovery-background` / `--skin-host-background` / 宿主白色）。完全透明（`transparent` 或 alpha 0）会保留；非零 alpha 仍按旧规则转为不透明 RGB。 |
+| `--skin-recovery-toolbar-foreground` | 图标/文字色。与不透明按钮背景的对比度必须 ≥ 4.5；背景透明时改与 `surface` 令牌或宿主采样的锚点/祖先不透明底色比较。整组颜色不可读时，背景和文字一起回退到已解析的胶囊配色。 |
+| `--skin-recovery-toolbar-border` | 边框色。完全不透明时与有效背景的对比度必须 ≥ 3，否则使用已解析的胶囊边框；完全透明边框有效。 |
+| `--skin-recovery-toolbar-hover-background` | 悬停背景，默认使用正常背景；宿主独立检查悬停后的文字对比度，不合格时回退到正常背景。 |
+| `--skin-recovery-toolbar-hover-border` | 悬停边框，默认使用正常边框；校验颜色语法，允许 Classic 的 subtle `#b8cfe8` 边缘，不强制 3:1。 |
+| `--skin-recovery-toolbar-surface` | 可选的完全不透明底色，仅用于透明按钮/悬停背景的文字对比度检查，不绘制按钮本身。优先级为 per-part、global、锚点/祖先计算背景采样、宿主白色。渐变或图片顶栏应显式提供该令牌。 |
+| `--skin-recovery-toolbar-radius` | 圆角，px 长度，限制 0–24，默认 6；胶囊的 999px 不会带入 toolbar。 |
+| `--skin-recovery-toolbar-font` | 字体族列表，规则与胶囊相同：只接受已安装字体或通用族名，皮肤 `@font-face`（包括 `ws-` 前缀）整项忽略。 |
+| `--skin-recovery-toolbar-font-size` | 字号，px，默认沿用当前尺寸档位的宿主字号（≥ 11/12/13 px），限制 11–20 px；不能低于宿主下限。 |
+| `--skin-recovery-toolbar-padding` | 一个或两个长度值（`上下 左右`，或一个值表示四边相同），默认 `6px 12px`，每个方向限制 0–48 px；接受 px 和无单位 `0`。`appearance: "icon"` 时宿主强制零内边距。 |
+| `--skin-recovery-toolbar-height` | 最小高度，px。省略时保持当前尺寸档位的 28/32/36 px；显式值限制 22–72 px，因此 Classic 22px 仅在 toolbar 生效。胶囊仍保持 28/32/36 px。 |
+| `--skin-recovery-toolbar-shadow` | `none` 或单个简单 `box-shadow`（2–4 个 px 偏移/尺寸加一个颜色，最长 160 字符），默认 `none`。`url()`、`var()`、多个阴影和额外声明一律忽略为 `none`，胶囊阴影不会带入。 |
+| `--skin-recovery-toolbar-gap` | 组合式两个宿主按钮之间的间距，px，默认 4，限制 0–16；Classic 可设 `1px`。独立式各自只有一个按钮。 |
+| `--skin-recovery-toolbar-icon-size` | 宿主图标边长，px，默认 16，限制 12–24。`appearance: "icon"` 时按钮宽度为 `max(24px, icon-size + 8px)`，16px 图标对应 Classic 24px 按钮。 |
+
+无效、不可读的颜色，越界的字号/高度/内边距/间距/图标尺寸，皮肤字体和非法阴影都只会回退到可见的宿主默认值，不会隐藏按钮。toolbar 文案由宿主按当前界面语言本地化，长文本换行而不是裁掉；`prefers-reduced-motion` 下同样没有过渡。
+
+**Classic 麦克风按钮对齐示例**（22px 高、透明底、1px 边框、2px 圆角、11px 字号、16px 图标、1px 组间距）：
+
+```css
+:root {
+  --skin-host-toolbar-background: transparent;
+  --skin-host-toolbar-foreground: #1a1a1a;
+  --skin-host-toolbar-border: transparent;
+  --skin-host-toolbar-hover-background: #eaf2fd;
+  --skin-host-toolbar-hover-border: #b8cfe8;
+  --skin-host-toolbar-radius: 2px;
+  --skin-host-toolbar-font-size: 11px;
+  --skin-host-toolbar-padding: 0 4px;
+  --skin-host-toolbar-height: 22px;
+  --skin-host-toolbar-gap: 1px;
+  --skin-host-toolbar-icon-size: 16px;
+  --skin-host-toolbar-surface: #ffffff;
+}
+```
+
+配合 `"appearance": "icon"` 使用。`surface` 只参与可读性计算；顶栏实际不是白色时应改成真实不透明底色。图标按钮的零内边距由宿主强制执行，`padding` 令牌仍用于 `label` / `icon-and-label`。
+
+**旧 slots 兼容**：旧包里的 `{ "anchor": ..., "align": ..., "compact": ... }` 没有 `mode`，仍按胶囊停靠，行为不变；`chrome.json` 的其它字段（`visibleParts`、`hiddenParts`、`icons`）不受影响。只有显式写 `mode: "toolbar"` 才会切换形态。
+
+**不影响其它宿主控件**：工具栏令牌只作用于恢复按钮。授权对话框（`--skin-permission-*`）和皮肤加载失败横幅（`--skin-load-recovery-*`）继续使用各自令牌与默认外观；本节的变量不会改变它们。
+
+#### 受保护控件的主题化
+
+28 个受保护部件里，`host.recovery`、`app.skin-load-recovery` 和授权对话框由宿主在闭合 Shadow DOM 中绘制，`host.permission` 目前没有渲染点；其余 25 个都渲染在 `.ws-skin-root` 内（服务器/频道密码弹窗也在根内，不是 `Teleport`）。开放皮肤（schemaVersion 3/4）可以直接用 `skin.css` 给它们换肤；宿主只保留「不能隐藏 / 不能移出视口 / 不能禁用 / 使用内置皮肤的路径不能被切断」四条底线。
+
+**应用 DOM 内的受保护控件。** 颜色、`var()` 颜色、纯色/渐变/包内位图背景、边框、圆角、`font-family`/`font-size`、内边距、宽高、`box-shadow`、`text-shadow`、`filter`（字面值）、`outline` 等纯视觉属性都可以写：
+
+```css
+[data-ws-part="voice.audio-dock.microphone"],
+[data-ws-part="auth.password.dialog"],
+[data-ws-part="home.footer.clear"] {
+  color: var(--skin-ink);
+  background: linear-gradient(135deg, #0f172a, #1e3a5f);
+  border: 2px solid var(--skin-accent);
+  border-radius: 16px;
+  font: 600 14px/1.4 Tahoma, "Segoe UI", sans-serif;
+  padding: 10px 16px;
+  min-width: 56px;
+  min-height: 56px;
+  box-shadow: 0 8px 24px #0006;
+}
+```
+
+以下规则仍会被拒绝，因为它们会隐藏、禁用或把控件移出视口：`display:none`、`visibility:hidden/collapse`、`opacity:0`、`pointer-events:none`、使 `clip`/`clip-path`/`mask` 完全裁掉内容、`transform`/`scale` 缩到 0、`inset`/`top`/`left`/`margin` 等把控件推到视口外，以及在这些隐藏/移动属性上使用 `var()`/`attr()`。`margin` 仍算移动属性，所以 `margin: var(--skin-gap)` 会被拒绝；普通的小 `margin` 数值可以写。自定义变量仍然只能使用 `--skin-` 前缀。
+
+个别受保护部件的子元素（例如音频面板和音频设置里的 `<input type="range">`）由 Vue 写入内联 `style`；要给滑轨本身换肤，用视觉属性的 `!important` 覆盖即可，受保护的外壳不受影响。
+
+**宿主自有的受保护控件。** `host.recovery`、`app.skin-load-recovery` 横幅和授权对话框在闭合 Shadow DOM 内，皮肤 CSS 不能命中。宿主提供一组统一的令牌；皮肤把变量写在活动皮肤根（`:root`，编译后就是皮肤根）上即可，恢复胶囊也接受写在锚点或其祖先上的值：
+
+| 控件 | 每部件前缀 | 说明 |
+| --- | --- | --- |
+| `host.recovery` | `--skin-recovery-*` | 兼容原有令牌；写到锚点、锚点祖先或皮肤根上都有效 |
+| `app.skin-load-recovery` | `--skin-load-recovery-*` | 皮肤加载失败时出现的顶部横幅；只换肤，不参与停靠。令牌取自横幅出现时的**活动**皮肤：加载失败后宿主会退回内置皮肤（内置皮肤不声明令牌），所以失败皮肤自己的值通常不会作用在自己的横幅上，横幅保持默认琥珀色 |
+| 授权对话框（`host.permission` 概念） | `--skin-permission-*` | `host.permission` 没有 DOM 渲染点；令牌作用于宿主自己的授权对话框 |
+
+每个每部件令牌都有全局回退：`--skin-host-accent`、`--skin-host-background`、`--skin-host-foreground`、`--skin-host-border`、`--skin-host-radius`、`--skin-host-font`、`--skin-host-size`。每部件值优先于全局值。例如：
+
+```css
+:root {
+  --skin-host-accent: #47dcc4;
+  --skin-host-background: #0b1418;
+  --skin-host-foreground: #edf8f5;
+  --skin-host-border: #2a5a54;
+  --skin-host-radius: 10px;
+  --skin-host-font: Tahoma, "Segoe UI", sans-serif;
+  --skin-host-size: medium;
+
+  /* 只覆盖恢复胶囊，其他宿主控件继续使用全局值 */
+  --skin-recovery-background: #102030;
+}
+```
+
+宿主从计算样式读取这些变量，通过影子根内的探针解析颜色（`oklch()`、`color-mix()` 等现代写法会先换算成 sRGB 再检查对比度），再写入控件自己的 `--ws-control-*` 变量；皮肤样式晚于皮肤 ID 加载、运行时插件追加样式、窗口尺寸变化让 `@media` 里的令牌生效时，宿主会自动重新读取，不需要刷新页面。皮肤不能写入 Shadow DOM 内部，也不能替换结构令牌。安全底线与其他受保护控件一致：
+
+- 背景强制不透明（alpha 视为 1）。
+- 文字与背景对比度必须 ≥ 4.5，强调色与背景 ≥ 3；任一不达标时整组颜色回退到宿主默认，而不是只改一项。
+- 边框与背景对比度 ≥ 3，否则使用宿主默认边框。
+- 圆角只接受 px 并限制上限（恢复胶囊 999px，横幅和授权对话框 64px）。
+- 字体族只允许字母、数字、空格、逗号、引号和连字符，最长 120 字符；只认系统已安装字体和通用族名（`sans-serif` 等）。列表里只要有一个族名来自文档里的 `@font-face`，或带有编译器给皮肤字体加的 `ws-` 作用域前缀（包括放在暂未生效的 `@media` 里的字体），整项令牌就被忽略，因为自带字体可以把字形做成空白，让宿主控件的文字消失。应用 DOM 内的受保护控件不受此限制，照常可以在 `skin.css` 里用皮肤字体。
+- `size` 只接受 `small`、`medium`、`large`，并且只能把命中区域/字号调大；恢复胶囊为 28/32/36px 命中区域、11/12/13px 字号，横幅和授权对话框以自身更大的内置尺寸为下限。
+- 授权对话框的主按钮文字色由宿主根据强调色自动选择黑/白；如果黑白两种文字在强调色上都达不到 4.5，这组颜色同样整体回退到宿主默认。
+- 恢复胶囊停靠后如果锚点消失、被遮挡或压到其他受保护控件，仍会回退到默认位置；横幅固定在顶部，授权对话框始终是顶层模态框，二者不参与停靠，因此不会因为皮肤布局而找不到。
+
+`Ctrl+Alt+Shift+R`（macOS 为 `⌘+⌥+⇧+R`）和「使用内置皮肤」的重置路径完全不受令牌影响。旧皮肤继续写 `--skin-recovery-*` 也能工作；新皮肤建议优先使用全局 `--skin-host-*`，只在需要区分具体控件时写每部件覆盖。
+
+`host.watermark`、`host.hint` 与 `host.voice-status-decoration` 属于默认隐藏的装饰：官方/内置皮肤（Day、Night、ILLUSIA、KAAK）不会渲染它们，外观与生产版一致。主题化宿主外壳的皮肤需在 `chrome.json` 中用 `visibleParts` 明确开启；`chrome.json` 的 `hiddenParts` 仍然优先。
+
+示例（v3 `skin.css`）：
+
+```css
+/* 只命中宿主部件，编译后进入文档级宿主作用域 */
+[data-ws-part="host.plugins.launcher"] {
+  background: #1d4f9c;
+  color: #fff;
+  border-radius: 4px;
+  padding: 8px 12px;
+  font-size: 12px;
+}
+[data-ws-part="host.watermark"] { color: #dbe8f7; opacity: .08; }
+[data-ws-part="host.hint"] { display: none; }
+```
+
+宿主图标槽用 `data-ws-icon-slot` 标记，槽名即部件名，可在 CSS 中直接换背景位图；也可用下面的 `chrome.json` 声明式覆盖。可用槽名：
+
+| 槽名 | 位置 |
+| --- | --- |
+| `host.plugins.launcher` | 顶部工具栏插件按钮图标 |
+| `language.trigger` | 语言下拉触发器图标 |
+| `skin.trigger` | 皮肤下拉触发器图标 |
+| `home.toolbar.settings` | 首页工具栏设置图标 |
+| `voice.performance` | 语音页 Voice status / 性能触发器图标 |
+
+### `chrome.json`：声明式显示 / 隐藏、图标位图覆盖与控件停靠
+
+v3/v4 清单可增加可选字段 `"chrome": "chrome.json"`，文件位于包根目录，最多 32 KiB：
+
+```json
+{
+  "schemaVersion": 1,
+  "visibleParts": ["host.watermark", "host.hint", "host.voice-status-decoration"],
+  "hiddenParts": ["home.footer.decoration"],
+  "icons": {
+    "language.trigger": "assets/icons/language.png",
+    "skin.trigger": "assets/icons/skin.png",
+    "host.plugins.launcher": "assets/icons/apps.png"
+  },
+  "slots": {
+    "host.recovery": { "anchor": "voice.audio-dock", "align": "start", "compact": true }
+  }
+}
+```
+
+| 字段 | 规则 |
+| --- | --- |
+| `visibleParts` | 可选，最多 32 项，只能是本文档「可隐藏的装饰部件」白名单中的宿主装饰名。`host.watermark`、`host.hint`、`host.voice-status-decoration` 默认隐藏；皮肤需在这里明确列出才会渲染。省略该字段时装饰保持隐藏，即使包内已有 `hiddenParts` 或 `icons`（宿主不再根据生成的 CSS 猜测旧包意图）。内置皮肤没有 `chrome.json`，因此始终不显示这些装饰。实例级 `hiddenParts` 与皮肤 `hiddenParts` 仍然优先。 |
+| `hiddenParts` | 最多 32 项，只能是本文档「可隐藏的装饰部件」白名单中的名字；编译成 `display:none` 并写入皮肤 CSS。可信控件、恢复入口与必要音频路径（如 `voice.audio-dock`、`voice.connection-status`、`home.footer.clear`）永不允许出现，皮肤 CSS 直接隐藏它们也会被拒绝。 |
+| `icons` | 最多 16 项；键必须是上表的图标槽名；值必须是包内 `assets/icons/<文件名>` 的位图相对路径。 |
+| `slots` | 可选，最多 8 项；键名只能是 `host.recovery`（整组）或 `host.recovery.built-in` / `host.recovery.library`（独立 toolbar 按钮），两种写法互斥。值只能包含 `anchor`、`align`、`compact`、`mode`、`appearance`；`anchor` 可以是单个部件名或最多 8 个候选名的数组。详见上文「将恢复入口停靠到皮肤布局」与「工具栏模式」。未知键、指向 `host.*` 或可信宿主部件的锚点、`toolbar` 配 `compact`、非法 `appearance` 或胶囊中的图标形态都会被拒绝。 |
+
+工具栏形态只需在 `host.recovery` 上写 `"mode": "toolbar"`（两个按钮共用一个锚点）：
+
+```json
+"slots": {
+  "host.recovery": {
+    "mode": "toolbar",
+    "anchor": ["home.header", "voice.header"],
+    "align": "end"
+  }
+}
+```
+
+也可以改用独立按钮键，让两个动作各自停靠：
+
+```json
+"slots": {
+  "host.recovery.built-in": { "anchor": ["home.header-tools", "voice.header-actions"], "align": "end" },
+  "host.recovery.library": { "anchor": ["home.header-tools", "voice.header-actions"], "align": "start" }
+}
+```
+
+图标文件约定：仅 PNG / JPG / WebP / AVIF / GIF（**不接受 SVG**），路径必须位于 `assets/icons/` 下且只有一层文件名（不允许 `..`、绝对路径、`\`、`%`、空格或外部 URL）。导入端与服务端登记时都会校验路径、文件是否存在、MIME 是否为位图、单张不超过 64 KiB、总量不超过 512 KiB。宿主把位图编译进皮肤 CSS 的 `background-image`，并隐藏槽内的矢量图形；`url()` 仍走包内资源解析，无法引用外部地址。
+
+实例级默认值：启动网关时设置环境变量 `WEBSPEAK_HOST_CHROME_HIDDEN_PARTS`（逗号或空格分隔，例如 `host.watermark,host.hint`）。`/api/public-config` 会返回校验后的 `hiddenHostParts`，宿主据此默认折叠这些非关键装饰；未知或受保护的名字会被忽略。宿主的三个装饰部件默认就是隐藏的；皮肤通过 `chrome.json` 的 `visibleParts` 开启，实例默认值与皮肤 `hiddenParts` 取并集并优先于 `visibleParts`。
+
+`home.footer` 是容器，包含必要的「清除本地数据」链接 `home.footer.clear`，因此**不在**可隐藏列表；纯装饰文案被拆分为 `home.footer.decoration`，只隐藏它不会破坏恢复路径。
 
 ### 令牌、字体、动效和图片
 
@@ -476,28 +823,44 @@ v1/v2 外观可以因窄屏而更换图片裁切或装饰，但 @media 规则也
 
 v1/v2 校验器会阻止隐藏必要操作控件和其容器。v3 可改变显示状态，因此皮肤开发者必须保留语音操作路径；授权界面、皮肤选择和恢复入口由宿主在皮肤作用域之外提供。以下选择器是旧格式对可选装饰部件的透明度白名单：
 
+下面这份清单是**唯一**的可隐藏装饰部件白名单，由 `src/shared/skin-visual-parts.ts` 的 `DECORATIVE_PART_IDS` 定义；CSS 校验器（`OPTIONAL_VISUAL_PARTS`）、布局编辑器（`DECORATIVE_PART_IDS`）与 `chrome.json` 的 `hiddenParts` 共用它，三者永远一致：
+
 ```css
+[data-ws-part="demo.avatar"]
+[data-ws-part="demo.badge"]
+[data-ws-part="demo.note"]
+[data-ws-part="demo.poke-notification"]
+[data-ws-part="demo.wave"]
+[data-ws-part="demo.member-status"]
+[data-ws-part="home.feature"]
+[data-ws-part="home.features"]
+[data-ws-part="home.footer.decoration"]
 [data-ws-part="home.hero.eyebrow"]
 [data-ws-part="home.gateway-status"]
-[data-ws-part="home.features"]
-[data-ws-part="home.feature"]
+[data-ws-part="home.join-card.sonar"]
+[data-ws-part="home.join-card.waveform"]
 [data-ws-part="home.visitors"]
+[data-ws-part="voice.activity.artwork"]
 [data-ws-part="voice.activity-heading"]
 [data-ws-part="voice.member.avatar"]
+[data-ws-part="voice.member.avatar-wrap"]
 [data-ws-part="voice.member.live-indicator"]
 [data-ws-part="voice.member-row.avatar"]
+[data-ws-part="voice.performance.metrics"]
+[data-ws-part="voice.performance.webrtc-stats"]
 [data-ws-part="voice.screen-player.viewer-avatar"]
 [data-ws-part="voice.screen-player.live"]
-[data-ws-part="demo.badge"]
-[data-ws-part="demo.wave"]
-[data-ws-part="demo.avatar"]
-[data-ws-part="demo.member-status"]
-[data-ws-part="demo.note"]
+[data-ws-part="host.watermark"]
+[data-ws-part="host.hint"]
+[data-ws-part="host.voice-status-decoration"]
+[data-ws-part="host.plugins.launcher"]
 ```
 
-上面必须使用单独的精确属性选择器；不能通过父容器、组合选择器或子元素间接隐藏/重置内容。关键帧只有在其动画仅被这些可选部件引用时，才可使用透明度归零；若关键帧也被必要控件引用或动画名通过变量指定，则会被拒绝。`clip`、`clip-path` 和 `mask` 一律不允许，避免视觉裁切误伤真实控件。校验器是防止布局回归的边界，不是视觉质量证明；自定义字体、复杂背景和高对比特效仍需人工检查文字可读性与控件辨识度。
+上面必须使用单独的精确属性选择器；不能通过父容器、组合选择器或子元素间接隐藏/重置内容。`host.watermark`、`host.hint`、`host.voice-status-decoration` 默认不渲染，`chrome.json#visibleParts` 才是它们的开启开关。
 
-皮肤可以重画控制外观。v1/v2 不能重新布置必要操作；v3 可以，因此须人工实测加入/退出、麦克风状态、设置、菜单、屏幕共享退出、音量、全屏等操作的可达性。校验成功不代表设计质量合格；提交前要逐页实测窄屏和桌面尺寸、所有界面语言、键盘焦点与减少动效设置。
+关键帧与普通声明遵循同一套受保护控件检查，但只检查动画能够**停留**的帧：`to` / `100%` 始终检查；`from` / `0%` 仅在引用它的声明（含同一主体上另一条规则的方向 / 填充 / 播放状态长属性）使用 `reverse`、`alternate`、`alternate-reverse` 方向、`backwards` / `both` 填充模式或 `paused` 播放状态时检查；转义的 `to` / `from` 与 `1e2%` 这类写法按停留帧识别；`50%` 等中间帧不会因为过渡状态被拒绝，缺少 `to` / `100%` 时结束状态回到元素自身样式（`paused` 配合负延迟、或超长动画停在中间帧属于已知残留，由闭合 Shadow DOM 的恢复胶囊兜底）。受保护控件上被拒绝的写法包括 `display: none`、`visibility: hidden|collapse`、`opacity` ≤ 0.01（含 `0`、`0%`、`0e0`、`calc(0)` 等）、`pointer-events: none`、`filter` / `-webkit-filter` 的 `opacity(≤0.01)` / `brightness(0)`、`transform` / `scale` 的零缩放、`content-visibility: hidden`、`clip-path` 的 `inset(...)`（任一边对合计 ≥ 100%）、`circle(0)` / `ellipse(0 …)`、`clip: rect(0,0,0,0)`，以及 `mask` / `mask-image` 的 `alpha(0)` / `luminance(0)` 或全透明渐变色标；`polygon()` 等装饰性裁切不受限制。受保护主体的判定会展开 `:is()` / `:where()` 参数、双重否定 `:not(:not(X))` 与 `:nth-child(An+B of S)` / `:nth-last-child(...)` 的 `S`，`[data-ws-part="…" i]` 按不区分大小写匹配。把控件移出视口只在明显越界时拒绝：负向 ≤ -1000px 或 ≤ -100%，正向 ≥ 2000px 或 ≥ 200%（`margin` / `inset` / `left` / `right` / `top` / `bottom` / `translate` / `transform`，含简单 `calc()` 与 `matrix()` 平移）；`scale`、`rotate` 和小幅平移不受影响。`host.plugins.overlay` 的布局锁在关键帧中复用普通声明的属性锁：停留帧里的定位、变换等锁定属性只能取中性或单位变换（`none`、`auto`、`static`、`0`、`scale(1)`、`translateY(0)`、`rotate(0deg)` 或 CSS 全局关键字），尺寸属性仅在达到视口尺寸时拒绝（含 `calc(50vw * 2)`）；入场动画停在这些值时通过。受保护控件和 `host.plugins.overlay` 上的 `animation` / `animation-name` 也不能用 `var()` / `attr()` 间接指定动画名；受保护控件上的 `filter` / `-webkit-filter`、`clip` 与 `content-visibility` 同样只接受字面值，不能用 `var()` / `attr()`（否则变量可以绕过上面的隐藏检查），其他部件不受影响。只被可选/装饰部件引用的关键帧仍可隐藏它们，v3 对非受保护部件的隐藏只给出警告。校验器是恢复路径的最后一道安全网，不是布局或视觉质量检查；自定义字体、复杂背景和高对比特效仍需人工检查文字可读性与控件辨识度。
+
+皮肤可以重画控制外观。v1/v2 不能重新布置必要操作；v3 可以，因此须人工实测加入/退出、麦克风状态、设置、菜单、屏幕共享退出、音量、全屏等操作的可达性。v3 也不能用大的负 `margin*`、`inset`/`translate` 等把受保护控件移出视口，或把 `host.plugins.overlay` 及其后代改成定位全屏、放大到覆盖视口（`zoom` 等）；这些写法会在导入时被拒绝。装饰性宿主外壳（`host.watermark`、`host.hint`、`host.voice-status-decoration`、`host.plugins.launcher`）和普通页面部件不受布局锁限制，可以自由使用 flex/grid、重定位、自定义尺寸、大背景和动画；固定定位或极端 `z-index` 只会给出提示。开放皮肤（v3/v4）的布局与视觉质量由官方库的人工审核保证，编译器不会阻止一般性的布局回归。校验成功不代表设计质量合格；提交前要逐页实测窄屏和桌面尺寸、所有界面语言、键盘焦点与减少动效设置。
 
 CSS 被限定在 `.ws-skin-root` 内，管理员页面不会继承皮肤。删除实例里的包会停止从服务器提供该包；已经下载过的浏览器副本会保留在本地存储，因此仍可能在该浏览器的选择器中出现。清除该站点的浏览器数据可移除本地副本。
 

@@ -4,6 +4,7 @@ import { listInstalledSkins, loadLocalPreferences, saveLocalPreferences } from "
 import { BUILTIN_SKIN_CATALOG, getPublicDefaultSkinId, isPublicSkinEnabled, listPublicSkins, type SkinCatalogEntry } from "../services/skin-catalog.js";
 import { activateSkin, BUILTIN_DARK_SKIN, BUILTIN_LIGHT_SKIN, clearCustomSkinStyle, getStoredSkinId } from "../services/skin-runtime.js";
 import { createSkinOperation } from "../services/skin-operation.js";
+import { setSkinHostChromeParts, setHostChromeActiveSkin, hostBuiltInSkinRequests } from "../services/host-chrome.js";
 import { getStoredTheme, isDarkTheme, saveTheme, type ThemeMode } from "../services/theme.js";
 import type { InstalledSkin } from "../services/skin-pack.js";
 
@@ -31,17 +32,25 @@ export function usePublicSkin(options: PublicSkinOptions = {}) {
   let disposed = false;
   const owns = (operation: ReturnType<typeof createSkinOperation>) => !disposed && current === operation;
   function cancel() { current?.cancel(); current = undefined; }
-  function begin() {
+  function begin(timeoutMs = options.timeoutMs) {
     cancel();
-    return current = createSkinOperation({ timeoutMs: options.timeoutMs });
+    return current = createSkinOperation({ timeoutMs });
   }
   onScopeDispose(() => { disposed = true; cancel(); });
+  // Host decorations depend on the active skin's chrome.json opt-in. Built-in
+  // skins leave `activeSkin` empty, which keeps host chrome hidden by default.
+  // Only `visibleParts` opts in: chrome.json hiddenParts/icons generate host
+  // CSS containing `data-ws-part="host.…"`, so inspecting the combined stylesheet
+  // would wrongly treat every hiddenParts-only pack as host-chrome themed.
+  watch(activeSkin, (skin) => setSkinHostChromeParts(skin?.chromeData), { immediate: true, flush: "sync" });
+  // The recovery affordance is persistent while a non-bundled skin is applied.
+  watch(activeSkinId, (id) => setHostChromeActiveSkin(id), { immediate: true, flush: "sync" });
 
   async function apply(id: string, operation: ReturnType<typeof createSkinOperation>, persist = true, updateTheme = false, clearLoadError = true) {
     operation.check();
     if (!canUseSkin(id)) id = fallbackId();
     const entry = catalogSkins.value.find(skin => skin.id === id);
-    const skin = await operation.wait(activateSkin(id, entry?.version, options.appVersion?.(), { signal: operation.signal }));
+    const skin = await operation.wait(activateSkin(id, entry?.version, options.appVersion?.(), { signal: operation.signal, timeoutMs: operation.timeoutMs }));
     if (!owns(operation)) return;
     if (!builtin(id) && !skin) throw new Error("The selected skin could not be activated.");
     activeSkin.value = skin;
@@ -89,7 +98,8 @@ export function usePublicSkin(options: PublicSkinOptions = {}) {
   }
   async function select(id: string) {
     if (disposed) return;
-    const operation = begin();
+    // A user-selected package can take longer to download on a cold cache.
+    const operation = begin(options.timeoutMs ?? (builtin(id) ? undefined : 25_000));
     try {
       try { localStorage.setItem("webspeak:skin-choice", id); } catch { /* Optional storage. */ }
       await apply(id, operation, true, true);
@@ -133,6 +143,10 @@ export function usePublicSkin(options: PublicSkinOptions = {}) {
     skinReady.value = true;
     void select(fallbackId());
   }, { flush: 'sync' });
+  // Host-owned recovery's guaranteed action: reset to the built-in skin. It is
+  // independent of the skinnable plugin overlay, so it also works when that
+  // overlay is hidden with `display: none`.
+  watch(hostBuiltInSkinRequests, () => { if (!disposed) void switchToBuiltIn(); }, { flush: 'sync' });
   return { activeSkin, activeSkinId, skinReady, skinLoadError,
     installedSkins: computed(() => installedSkins.value.filter(skin => canUseSkin(skin.id))),
     catalogSkins: computed(() => catalogSkins.value.filter(skin => canUseSkin(skin.id))),
