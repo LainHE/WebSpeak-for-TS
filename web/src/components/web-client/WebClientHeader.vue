@@ -66,6 +66,7 @@
         @change="emit('skinChange', $event)"
       />
       <LanguageSwitcher
+        skin-icon
         v-model="language"
         class="join-language-switcher"
         :menu-label="t('languageMenu')"
