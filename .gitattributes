@@ -1,4 +1,8 @@
-# 合并上游代码时始终保留本仓库的 workflow 版本（LainHE 命名空间），避免 workflow 被覆盖或冲突
+# 合并上游代码时始终保留本仓库的客制化版本（LainHE 命名空间），避免被覆盖或冲突
+# 注意：merge=ours 不是 git 内置驱动，新克隆后必须执行一次
+#   powershell -ExecutionPolicy Bypass -File scripts/setup-merge-driver.ps1
+#   bash scripts/setup-merge-driver.sh
+# 否则本文件的规则不生效，客制化文件仍会冲突
 .github/workflows/docker-publish.yml merge=ours
 
 web/src/components/web-client/WebClientHeader.vue merge=ours
