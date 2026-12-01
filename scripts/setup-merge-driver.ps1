@@ -44,6 +44,7 @@ $UPSTREAM_BRANCH = 'master'
 
 $requiredRules = @(
     '.github/workflows/docker-publish.yml merge=ours',
+    '.github/workflows/sync-upstream.yml merge=ours',
     'web/src/components/web-client/WebClientHeader.vue merge=ours'
 )
 
@@ -102,7 +103,7 @@ if ($missing.Count -gt 0) {
     exit 2
 }
 if ($driver -or (-not $Check)) {
-    Write-Ok '客制化保护就绪：合并上游时两个客制化文件保留本地版本。'
+    Write-Ok '客制化保护就绪：合并上游时受保护的客制化文件保留本地版本。'
 }
 
 # ---------- 5. 可选：同步上游 ----------

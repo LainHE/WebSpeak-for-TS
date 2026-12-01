@@ -53,6 +53,7 @@ while IFS= read -r rule; do
   fi
 done <<'RULES'
 .github/workflows/docker-publish.yml merge=ours
+.github/workflows/sync-upstream.yml merge=ours
 web/src/components/web-client/WebClientHeader.vue merge=ours
 RULES
 

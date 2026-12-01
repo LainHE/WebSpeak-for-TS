@@ -1,0 +1,258 @@
+# 定期把上游 EchoSixHIYA/WebSpeak-client-for-TeamSpeak 的改动合并进本 fork。
+#
+# 安全原则：只有在「能干净合并 + 构建能通过」时才推送。
+#   - 冲突：中止合并、不动 master，开 issue 等人处理
+#   - 构建失败：不推送，开 issue 留证
+#   - 全程不使用 force push，不会覆盖或静默丢弃本仓库的客制化
+#
+# 客制化保护依赖仓库根的 .gitattributes（merge=ours），
+# 该驱动不是 git 内置的，所以每个 job 里都必须先执行
+#   git config merge.ours.driver true
+# 否则 docker-publish.yml / WebClientHeader.vue 的改动仍会被上游覆盖。
+
+name: Sync upstream
+
+on:
+  schedule:
+    # 每天 UTC 18:00 = 北京时间次日 02:00
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只尝试合并和构建，不推送到 master
+        type: boolean
+        default: false
+      skip_build_check:
+        description: 跳过构建校验（构建环境本身出问题时的逃生口）
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: EchoSixHIYA/WebSpeak-client-for-TeamSpeak
+  UPSTREAM_BRANCH: master
+  TARGET_BRANCH: master
+  NODE_VERSION: '22.22.2'
+
+jobs:
+  sync:
+    name: Merge upstream into fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git and verify customization guards
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # merge=ours 是自定义驱动，不注册这条配置的话 .gitattributes 等于没写
+          git config merge.ours.driver true
+
+          # 守护检查：客制化保护规则一旦丢失，宁可不合并
+          test "$(grep -Fc 'merge=ours' .gitattributes)" -ge 2
+          grep -Fq '.github/workflows/docker-publish.yml merge=ours' .gitattributes
+          grep -Fq 'web/src/components/web-client/WebClientHeader.vue merge=ours' .gitattributes
+          echo "客制化保护规则校验通过"
+
+      - name: Fetch upstream
+        id: upstream
+        run: |
+          set -euo pipefail
+          if ! git remote get-url upstream >/dev/null 2>&1; then
+            git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          fi
+          git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          NEW_COMMITS=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          UPSTREAM_SHA=$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")
+          UPSTREAM_SUBJECT=$(git log -1 --pretty=%s "upstream/${UPSTREAM_BRANCH}")
+
+          {
+            echo "new_commits=${NEW_COMMITS}"
+            echo "upstream_sha=${UPSTREAM_SHA}"
+            echo "upstream_subject=${UPSTREAM_SUBJECT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "上游 ${UPSTREAM_BRANCH}@${UPSTREAM_SHA} 领先 ${NEW_COMMITS} 个提交"
+
+      - name: Merge upstream
+        id: merge
+        if: steps.upstream.outputs.new_commits != '0'
+        env:
+          MERGE_MSG: Merge upstream/master into master
+        run: |
+          set -uo pipefail
+          UPSTREAM_REF="upstream/${UPSTREAM_BRANCH}"
+
+          if git merge --no-edit --no-ff "$UPSTREAM_REF" -m "$MERGE_MSG"; then
+            echo "state=merged" >> "$GITHUB_OUTPUT"
+            git --no-pager log --oneline -3
+            exit 0
+          fi
+
+          # 冲突：先留证据再回滚，保证工作区干净、master 不动
+          git diff --name-only --diff-filter=U > /tmp/conflict-files.txt || true
+          git diff --diff-filter=U > /tmp/conflict-detail.diff || true
+          git merge --abort || true
+
+          CONFLICT_FILES=$(paste -sd ', ' /tmp/conflict-files.txt 2>/dev/null || echo '未知')
+          echo "state=conflict" >> "$GITHUB_OUTPUT"
+          echo "conflicts=${CONFLICT_FILES}" >> "$GITHUB_OUTPUT"
+          echo "检测到合并冲突，已中止合并：${CONFLICT_FILES}"
+
+      - name: Setup Node
+        if: steps.merge.outputs.state == 'merged'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Verify build
+        id: build
+        if: steps.merge.outputs.state == 'merged' && inputs.skip_build_check != true
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm rebuild @discordjs/opus --foreground-scripts --no-audit --no-fund
+          npm --prefix web ci --no-audit --no-fund
+          npm run build
+          npm run web:build
+
+      - name: Push merge commit
+        id: push
+        if: >-
+          steps.merge.outputs.state == 'merged'
+          && steps.build.outcome != 'failure'
+          && inputs.dry_run != true
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "已推送到 origin/${TARGET_BRANCH}"
+
+      - name: Write job summary
+        if: always()
+        env:
+          NEW_COMMITS: ${{ steps.upstream.outputs.new_commits }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.upstream_sha }}
+          MERGE_STATE: ${{ steps.merge.outputs.state }}
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflicts }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          PUSHED: ${{ steps.push.outputs.pushed }}
+          SKIP_BUILD: ${{ inputs.skip_build_check }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## 上游同步结果"
+            echo
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游提交 | ${UPSTREAM_SHA:-未获取} |"
+            echo "| 待合并提交数 | ${NEW_COMMITS:-0} |"
+            echo "| 合并状态 | ${MERGE_STATE:-无新提交} |"
+            echo "| 构建校验 | $( [ "${SKIP_BUILD}" = "true" ] && echo '已跳过' || echo "${BUILD_OUTCOME:-未执行}" ) |"
+            echo "| 是否推送 | $( [ "${PUSHED}" = "true" ] && echo '已推送' || echo '未推送' ) |"
+            if [ "${DRY_RUN}" = "true" ]; then
+              echo "| 模式 | dry-run |"
+            fi
+            if [ -n "${CONFLICT_FILES:-}" ]; then
+              echo
+              echo "冲突文件："
+              echo '```'
+              echo "${CONFLICT_FILES}"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update issue when manual action is needed
+        if: >-
+          always()
+          && (steps.merge.outputs.state == 'conflict' || steps.build.outcome == 'failure')
+        uses: actions/github-script@v7
+        env:
+          NEW_COMMITS: ${{ steps.upstream.outputs.new_commits }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.upstream_sha }}
+          MERGE_STATE: ${{ steps.merge.outputs.state }}
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflicts }}
+        with:
+          script: |
+            const title = '上游同步需要人工处理';
+            const mergeState = process.env.MERGE_STATE;
+            const reason = mergeState === 'conflict'
+              ? `合并 \`upstream/master\` 时出现冲突，已中止合并，\`master\` 未被改动。`
+              : `合并后构建校验失败，已阻止推送，\`master\` 未被改动。`;
+            const body = [
+              reason,
+              '',
+              `- 上游提交：\`${process.env.UPSTREAM_SHA || '未知'}\``,
+              `- 待合并提交数：${process.env.NEW_COMMITS || '未知'}`,
+              mergeState === 'conflict' ? `- 冲突文件：${process.env.CONFLICT_FILES || '见运行日志'}` : null,
+              '',
+              '处理方式：在本地执行 `git fetch upstream && git merge upstream/master`，',
+              '人工解决后再推送；确认 `docker-publish.yml` 的 `IMAGE_NAME` 仍是 `ghcr.io/lainhe/webspeak`，',
+              '`WebClientHeader.vue` 的客制化按钮仍保留。',
+              '',
+              `运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            ].filter(Boolean).join('\n');
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
+            });
+            const existing = issues.find((issue) => issue.title === title && !issue.pull_request);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: existing.number, body,
+              });
+              core.info(`已追加评论到 issue #${existing.number}`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title, body,
+              });
+              core.info(`已创建 issue #${created.number}`);
+            }
+
+      - name: Close stale sync issue after success
+        if: steps.push.outputs.pushed == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = '上游同步需要人工处理';
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
+            });
+            for (const issue of issues) {
+              if (issue.title === title && !issue.pull_request) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: `本次上游同步已成功完成，自动关闭该 issue。运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: issue.number, state: 'closed',
+                });
+                core.info(`已关闭 issue #${issue.number}`);
+              }
+            }
