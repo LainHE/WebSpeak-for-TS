@@ -25,6 +25,13 @@
               :size="19" /></button></header
         ><div class="settings-content">
           <div class="settings-audio-card">
+          <section class="settings-section">
+            <div class="settings-form-row background-call-setting">
+              <span><strong>{{ t("backgroundCallTitle") }}</strong><small>{{ t("backgroundCallHint") }}</small></span>
+            </div>
+            <p v-if="backgroundCallActive" class="settings-hint background-call-note">{{ t("backgroundCallProcessingHint") }}</p>
+            <p v-if="backgroundCallInterrupted" class="settings-error background-call-note">{{ t("backgroundCallInterrupted") }}</p>
+          </section>
           <section class="settings-section"
             ><h3
               ><Icon
@@ -78,11 +85,11 @@
               ></div
             ><label class="settings-form-row">
               <span><strong>{{ t("noiseSuppression") }}</strong><small>{{ t("noiseSuppressionHint") }}</small></span>
-              <select class="noise-suppression-level" :value="noiseSuppressionMode" :aria-label="t('noiseSuppression')" @change="onNoiseSuppressionChange">
+              <select class="noise-suppression-level" :value="backgroundCallActive && noiseSuppressionMode !== 'off' ? 'browser' : noiseSuppressionMode" :aria-label="t('noiseSuppression')" @change="onNoiseSuppressionChange">
                 <option value="off">{{ t("noiseSuppressionOff") }}</option>
                 <option value="browser">{{ t("noiseSuppressionStandard") }}</option>
-                <option value="rnnoise">{{ t("noiseSuppressionLight") }}</option>
-                <option value="gtcrn">{{ t("noiseSuppressionStrong") }}</option>
+                <option value="rnnoise" :disabled="backgroundCallActive">{{ t("noiseSuppressionLight") }}</option>
+                <option value="gtcrn" :disabled="backgroundCallActive">{{ t("noiseSuppressionStrong") }}</option>
               </select>
             </label
               ><p class="settings-hint noise-suppression-status" :class="{ 'settings-error': Boolean(processingFallback) || Boolean(processingWarning) }">{{ processingStatus }}</p
@@ -99,6 +106,7 @@
                     :value="inputVolume * 100"
                     :style="rangeStyle(inputVolume, 1)"
                     :aria-label="t('inputVolume')"
+                    :disabled="backgroundCallActive"
                     @input="onInputVolume"
                   /></div
               ></div
@@ -115,12 +123,13 @@
                   :value="voxThreshold * 1000"
                   :style="rangeStyle(voxThreshold, 0.08)"
                   :aria-label="t('voxThreshold')"
+                  :disabled="backgroundCallActive"
                   @input="onVoxThreshold"
                 /></div
             ></div
             ><div class="audio-level-row"
               ><span>{{ t("micLevel") }}</span
-              ><strong>{{ Math.round(micLevel * 100) }}%</strong></div
+              ><strong>{{ backgroundCallActive ? t('backgroundCallNative') : `${Math.round(micLevel * 100)}%` }}</strong></div
             ><div class="audio-level-track"
               ><i :style="{ width: `${Math.round(micLevel * 100)}%` }"></i></div
             ><div class="mic-test"
@@ -228,7 +237,9 @@
             ><div class="audio-diagnostic"
               ><span>{{ t("audioStatus") }}</span
               ><strong>{{
-                audioContextState === "running"
+                backgroundCallActive && backgroundCallInterrupted
+                  ? t("audioSuspended")
+                  : backgroundCallActive || audioContextState === "running"
                   ? microphoneError
                     ? t("audioUnavailable")
                     : t("audioReady")
@@ -270,6 +281,8 @@ import type { useVoiceWebSocket } from "../../composables/useVoiceWebSocket.js";
 import type { useWebClientAudioControls } from "../../composables/useWebClientAudioControls.js";
 
 type AudioSettingsState = Pick<ReturnType<typeof useVoiceWebSocket>,
+  | "backgroundCallActive"
+  | "backgroundCallInterrupted"
   | "inputDevices"
   | "outputDevices"
   | "selectedInputDeviceId"
@@ -317,6 +330,8 @@ const { onDialogKeydown } = useDialogFocus(dialog, () => emit("close"));
 
 // The page owns the stable voice refs and audio controller; this dialog only presents them.
 const {
+  backgroundCallActive,
+  backgroundCallInterrupted,
   inputDevices,
   outputDevices,
   selectedInputDeviceId,
@@ -395,3 +410,11 @@ const processingStatus = computed(() => {
   return props.t("noiseSuppressionEngineOff");
 });
 </script>
+
+<style scoped>
+.background-call-setting { display: flex; align-items: flex-start; gap: 16px; }
+.background-call-setting span { flex: 1; min-width: 0; }
+.background-call-setting strong, .background-call-setting small { display: block; }
+.background-call-setting small { margin-top: 6px; font-size: 12px; line-height: 1.65; color: var(--text-muted); }
+.background-call-note { font-size: 12px; line-height: 1.65; }
+</style>

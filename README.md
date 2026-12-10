@@ -19,7 +19,9 @@
   </p>
 </div>
 
-当前版本 / Current version: **[v0.3.3](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.3)** · [更新内容 / Release notes](./docs/README.zh-CN.md#latest-release-notes)
+当前版本 / Current version: **[v0.3.4](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.4)** · [更新内容 / Release notes](./docs/README.zh-CN.md#latest-release-notes)
+
+[后台与锁屏通话 / Background and lock-screen calls](./docs/EXPERIMENTAL_BACKGROUND_CALLS.md)：自动启用，前台保留音频处理，后台使用原始麦克风音轨，无需单独开关；需要 WebRTC。 / Enabled automatically: foreground processing is preserved, background calls use the raw microphone, and no separate switch is needed. Requires WebRTC.
 
 ## 关于 WebSpeak · Overview
 

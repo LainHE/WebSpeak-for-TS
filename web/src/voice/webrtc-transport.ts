@@ -1,12 +1,13 @@
 import { isSessionDescription, type WebRtcClientMessage } from "../../../src/shared/webrtc.js";
+import { createNativeWebRtcInput, createWebRtcInput, type WebRtcInput } from "./webrtc-input.js";
 import { hasVoiceTurnServer, type VoiceIceServer } from "../../../src/shared/voice-ice.js";
-import { createWebRtcInput, type WebRtcInput } from "./webrtc-input.js";
 import { createMicrophoneMeter, type MicrophoneMeter } from "./microphone-meter.js";
 import { createWebRtcPlayback, type WebRtcPlaybackOptions } from "./webrtc-playback.js";
 import { addOpusFmtpParameters } from "../../../src/shared/opus-sdp.js";
+import { createWebRtcInputRoute } from "./webrtc-input-route.js";
 
 interface Microphone {
-  context: AudioContext;
+  context: AudioContext | null;
   stream: MediaStream;
   processedStream: MediaStream;
 }
@@ -24,6 +25,9 @@ interface TransportOptions {
   muted(): boolean;
   inputVolume(): number;
   accompanimentActive(): boolean;
+  backgrounded?(): boolean;
+  onInputRoute?(native: boolean): void;
+  onInputRouteError?(): void;
   releaseAccompaniment(): void;
   onLevel(rms: number | null, track: MediaStreamTrack): void;
   onReady(): void;
@@ -44,6 +48,7 @@ interface Attempt {
   answerTimer: number | null;
   connectionTimer: number | null;
   cancelIce: (() => void) | null;
+  inputRoute: ReturnType<typeof createWebRtcInputRoute> | null;
 }
 
 // One attempt owns peer negotiation, input, metering and remote playback. The
@@ -60,6 +65,8 @@ export function createWebRtcTransport(options: TransportOptions) {
     if (!record) return;
     const input = record.input;
     const meter = record.meter;
+    record.inputRoute?.dispose();
+    record.inputRoute = null;
     record.input = null;
     record.meter = null;
     if (input) clean(() => input.dispose());
@@ -148,7 +155,7 @@ export function createWebRtcTransport(options: TransportOptions) {
   async function start(connection: Connection): Promise<void> {
     stop();
     const record: Attempt = { connection, peer: null, input: null, meter: null,
-      active: false, closed: false, relay: false, answerTimer: null, connectionTimer: null, cancelIce: null };
+      active: false, closed: false, relay: false, answerTimer: null, connectionTimer: null, cancelIce: null, inputRoute: null };
     current = record;
     let microphone: Microphone | null;
     try { microphone = await options.prepareMicrophone(); }
@@ -178,15 +185,30 @@ export function createWebRtcTransport(options: TransportOptions) {
         options.onIceCandidateError?.(event.errorCode, event.url);
       };
       track.enabled = !options.muted();
-      const input = createWebRtcInput(context, processedStream, options.muted() ? 0 : options.inputVolume());
-      record.input = input;
-      peer.addTrack(input.stream.getAudioTracks()[0]!, input.stream);
+      const volume = options.muted() ? 0 : options.inputVolume();
+      const input = context ? createWebRtcInput(context, processedStream, volume) : createNativeWebRtcInput(stream, volume);
+      const raw = createNativeWebRtcInput(stream, volume);
+      record.input = {
+        stream: input.stream,
+        setVolume(value) { input.setVolume(value); raw.setVolume(value); },
+        setAccompaniment: source => input.setAccompaniment(source),
+        dispose() { input.dispose(); raw.dispose(); },
+      };
+      const native = !context || options.backgrounded?.() === true;
+      const sendingStream = native ? stream : input.stream;
+      const sender = peer.addTrack(sendingStream.getAudioTracks()[0]!, sendingStream);
+      record.inputRoute = createWebRtcInputRoute({ sender,
+        foreground: input.stream.getAudioTracks()[0]!, background: track, native,
+        isCurrent: () => isCurrent(record),
+        onChange: value => options.onInputRoute?.(value), onError: () => options.onInputRouteError?.(),
+      });
+      options.onInputRoute?.(native);
       peer.ontrack = event => {
         if (!isCurrent(record)) return;
         try { playback.attach(event.streams[0] ?? new MediaStream([event.track])); }
         catch { void failAttempt(record, "WEBRTC_PLAYBACK_FAILED"); }
       };
-      record.meter = createMicrophoneMeter(context, stream, rms => options.onLevel(rms, track));
+      if (context) record.meter = createMicrophoneMeter(context, stream, rms => options.onLevel(rms, track));
       peer.onconnectionstatechange = () => {
         options.onConnectionState?.(peer.connectionState);
         if (isCurrent(record) && peer.connectionState === "failed") void failAttempt(record, "WEBRTC_CONNECTION_FAILED");
@@ -248,5 +270,7 @@ export function createWebRtcTransport(options: TransportOptions) {
     get active(): boolean { return current?.active ?? false; },
     get output() { return playback.output; },
     setOutputVolume: playback.setVolume,
+    resumePlayback: playback.resume,
+    setBackgrounded(value: boolean): Promise<boolean> { return current?.inputRoute?.setNative(value) ?? Promise.resolve(false); },
   };
 }

@@ -181,7 +181,7 @@ class TestPeer extends EventTarget {
   remoteDescription = null;
   sender = { track: null, replaceTrack: async track => { this.sender.track = track; } };
   constructor(config) { super(); this.config = config; TestPeer.instances.push(this); }
-  addTrack(track) { this.sender.track = track; }
+  addTrack(track) { this.sender.track = track; return this.sender; }
   getSenders() { return [this.sender]; }
   async createOffer() { return { type: "offer", sdp: "test-offer" }; }
   async setLocalDescription(description) { this.localDescription = description; }
@@ -213,6 +213,7 @@ let useWebClientChat;
 let useWebClientChannels;
 let webClientTranslations;
 let voice;
+let voiceScope;
 const savedGlobals = new Map();
 function replaceGlobal(name, value) {
   if (!savedGlobals.has(name)) savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
@@ -264,6 +265,7 @@ beforeEach(() => {
     clearTimeout(timer) { clearTimeout(timer); browserTimers.delete(timer); },
   }));
   replaceGlobal("document", Object.assign(new EventTarget(), {
+    visibilityState: "visible",
     createElement: () => new TestAudioElement(),
     body: { append: element => audioElements.add(element) },
   }));
@@ -283,12 +285,14 @@ beforeEach(() => {
     getUserMedia: async () => microphoneStream(),
     enumerateDevices: async () => [],
   } });
-  voice = useVoiceWebSocket();
+  voiceScope = effectScope();
+  voice = voiceScope.run(() => useVoiceWebSocket());
 });
 
 afterEach(() => {
   voice?.stopMicrophoneTest();
   voice?.disconnect();
+  voiceScope?.stop();
   for (const timer of browserTimers) clearTimeout(timer);
   browserTimers.clear();
 });
@@ -795,6 +799,331 @@ async function connectWebRtc({ negotiateOnly = false } = {}) {
   }
   return { socket, peer: TestPeer.instances.at(-1) };
 }
+
+test("background calls automatically send the existing raw mic and preserve mute", async () => {
+  const stream = microphoneStream();
+  navigator.mediaDevices.getUserMedia = async () => stream;
+  assert.equal(voice.setBackgroundCallEnabled, undefined);
+  document.visibilityState = "hidden";
+  const { peer, socket } = await connectWebRtc();
+  assert.equal(voice.backgroundCallActive.value, true);
+  assert.equal(peer.sender.track, stream.track);
+  assert.ok(AudioContextStub.instances.length > 0, "retain the foreground processing graph for restoration");
+  assert.equal(voice.microphoneProcessing.engine, "browser");
+  voice.setMicrophoneMuted(true);
+  assert.equal(stream.track.enabled, false);
+  assert.ok(socket.messages.some(m => m.type === "setMicrophoneMuted" && m.payload.muted));
+  voice.setMicrophoneMuted(false);
+  assert.equal(stream.track.enabled, true);
+  await assert.rejects(voice.startAccompaniment(), /unavailable/);
+  assert.equal(voice.accompanimentErrorCode.value, "backgroundMode");
+  voice.disconnect();
+  assert.equal(stream.track.readyState, "ended");
+  assert.equal(peer.connectionState, "closed");
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("native capture selects play-and-record before permission and announces capture after permission", async () => {
+  const permission = deferred();
+  const intents = [];
+  navigator.audioSession = { type: "auto" };
+  navigator.mediaSession = { metadata: null, playbackState: "none", setActionHandler() {},
+    setMicrophoneActive(value) { intents.push(value); } };
+  navigator.mediaDevices.getUserMedia = () => {
+    assert.equal(navigator.audioSession.type, "play-and-record");
+    return permission.promise;
+  };
+  document.visibilityState = "hidden";
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await nextTurn();
+  assert.ok(!intents.includes(true), "do not announce a microphone that is still waiting on permission");
+  permission.resolve(microphoneStream());
+  await nextTurn();
+  assert.ok(intents.includes(true), "successful acquisition must synchronize the OS microphone state");
+});
+
+test("native background snapshots preserve mute and report real uplink counters", async () => {
+  document.visibilityState = "hidden";
+  const { peer } = await connectWebRtc();
+  peer.getStats = async () => new Map([
+    ["audio", { type: "outbound-rtp", kind: "audio", packetsSent: 123, bytesSent: 4567 }],
+    ["source", { type: "media-source", kind: "audio", audioLevel: 0.003, totalAudioEnergy: 0.0004, totalSamplesDuration: 3 }],
+  ]);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  let trace = voice.sessionTrace.snapshot();
+  assert.ok(trace.some(event => event.event === "call.capture" && event.data.visibility === "hidden" && event.data.enabled));
+  assert.ok(trace.some(event => event.event === "call.uplink" && event.data.packets === 123));
+  assert.ok(trace.some(event => event.event === "call.uplink" && event.data.levelPermille === 3 && event.data.energyMicro === 400));
+  assert.equal(voice.microphoneMuted.value, false);
+  voice.setMicrophoneMuted(true);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(voice.microphoneMuted.value, true);
+  assert.equal(voice.microphoneMuted.value, true, "visibility recovery cannot unmute the user");
+  assert.ok(AudioContextStub.gains.some(node => node.gain.value === 0));
+});
+
+test("background lifecycle evidence survives a five-minute screen-off interval within a bounded trace", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 9).getTime() });
+  voice.sessionTrace.record("call.capture", { visibility: "hidden", track: "live" });
+  voice.sessionTrace.record("audio.sample", { uplinkPackets: 100 });
+  t.mock.timers.tick(5 * 60_000);
+  voice.sessionTrace.record("call.capture", { visibility: "visible", track: "live" });
+  let trace = voice.sessionTrace.snapshot();
+  assert.ok(trace.some(event => event.event === "call.capture" && event.data.visibility === "hidden"));
+  assert.ok(!trace.some(event => event.event === "audio.sample"));
+  for (let index = 0; index < 300; index++) voice.sessionTrace.record("audio.sample", { uplinkPackets: index });
+  trace = voice.sessionTrace.snapshot();
+  assert.ok(trace.length <= 240);
+  assert.ok(trace.some(event => event.event === "call.capture" && event.data.visibility === "hidden"));
+});
+
+test("calls automatically exchange processed and native input on one live peer", async () => {
+  const stream = microphoneStream();
+  let requests = 0;
+  navigator.mediaDevices.getUserMedia = async () => { requests++; return stream; };
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  assert.notEqual(processed, stream.track);
+  assert.equal(voice.backgroundCallAvailable.value, true);
+  assert.equal(voice.backgroundCallActive.value, false);
+  voice.setInputVolume(0.35);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, stream.track);
+  assert.equal(voice.backgroundCallActive.value, true);
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.equal(voice.inputVolume.value, 0.35);
+  assert.equal(requests, 1, "visibility changes must not request another microphone");
+  assert.equal(TestPeer.instances.length, 1, "no renegotiation or replacement peer");
+  assert.equal(stream.track.readyState, "live");
+});
+
+test("native input at zero gain stays silent and scope disposal releases the microphone", async () => {
+  document.visibilityState = "hidden";
+  voice.setInputVolume(0);
+  const { peer } = await connectWebRtc();
+  assert.equal(peer.sender.track.enabled, false);
+  voice.setMicrophoneMuted(true);
+  voice.setMicrophoneMuted(false);
+  assert.equal(peer.sender.track.enabled, false, "unmute must preserve a zero input level");
+  voiceScope.stop();
+  assert.equal(peer.sender.track.readyState, "ended");
+  assert.equal(peer.connectionState, "closed");
+});
+
+test("a delayed foreground context resume cannot override a newer background transition", async () => {
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  const context = AudioContextStub.instances.at(-1), resume = deferred();
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  const raw = peer.sender.track;
+  context.state = "suspended";
+  context.resume = () => resume.promise;
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, raw, "keep native capture while foreground processing cannot run");
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  context.state = "running";
+  resume.resolve();
+  await nextTurn();
+  assert.equal(peer.sender.track, raw, "a stale resume must not route background audio through Web Audio");
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+});
+
+test("background capture bypasses but preserves foreground accompaniment and user mute", async () => {
+  const { peer, socket } = await connectWebRtc();
+  const processed = peer.sender.track, source = microphoneStream();
+  navigator.mediaDevices.getDisplayMedia = async () => source;
+  await voice.startAccompaniment();
+  voice.setMicrophoneMuted(true);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.notEqual(peer.sender.track, processed);
+  assert.equal(peer.sender.track.enabled, false);
+  assert.equal(source.track.readyState, "live");
+  assert.equal(voice.accompanimentActive.value, true);
+  const state = () => socket.messages.filter(message => message.type === "setAccompanimentActive").at(-1).payload.active;
+  assert.equal(state(), false, "raw background input must not be advertised as an active accompaniment mix");
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(source.track.readyState, "live");
+  assert.equal(state(), true);
+  assert.equal(voice.microphoneMuted.value, true);
+});
+
+test("failed automatic input replacement is reported without re-acquiring or ending capture", async () => {
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  peer.sender.replaceTrack = async () => { throw new Error("replacement interrupted"); };
+  navigator.mediaDevices.getUserMedia = async () => { throw new Error("unexpected new permission"); };
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(peer.connectionState, "connected");
+  assert.equal(voice.backgroundCallInterrupted.value, true);
+  assert.ok(voice.sessionTrace.snapshot().some(event => event.event === "call.input" && event.data.result === "failed"));
+});
+
+test("a replaced call cannot be changed by an older input-switch completion", async () => {
+  const { peer } = await connectWebRtc(), pending = deferred();
+  peer.sender.replaceTrack = () => pending.promise;
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  document.visibilityState = "visible";
+  const { peer: replacement } = await connectWebRtc();
+  const processed = replacement.sender.track;
+  pending.resolve();
+  await nextTurn();
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.equal(replacement.sender.track, processed);
+  assert.equal(replacement.connectionState, "connected");
+});
+
+test("native system microphone interruption is reported without changing user mute", async () => {
+  document.visibilityState = "hidden";
+  const { peer } = await connectWebRtc();
+  const track = peer.sender.track;
+  track.muted = true;
+  track.dispatchEvent(new Event("mute"));
+  assert.equal(voice.backgroundCallInterrupted.value, true);
+  voice.setMicrophoneMuted(true);
+  track.muted = false;
+  track.dispatchEvent(new Event("unmute"));
+  assert.equal(voice.backgroundCallInterrupted.value, false);
+  assert.equal(voice.microphoneMuted.value, true);
+  assert.equal(track.enabled, false);
+});
+
+test("OS acknowledgement of a user mute is not reported as a background capture interruption", async () => {
+  document.visibilityState = "hidden";
+  const { peer } = await connectWebRtc();
+  voice.setMicrophoneMuted(true);
+  peer.sender.track.muted = true;
+  peer.sender.track.dispatchEvent(new Event("mute"));
+  assert.equal(voice.backgroundCallInterrupted.value, false);
+  voice.setMicrophoneMuted(false);
+  await nextTurn();
+  assert.equal(voice.backgroundCallInterrupted.value, true, "a still-muted source after unmute remains visible as an interruption");
+});
+
+test("automatic calls retire a processing preview still waiting on permission", async () => {
+  const permission = deferred();
+  const preview = microphoneStream();
+  const native = microphoneStream();
+  let requests = 0;
+  navigator.mediaDevices.getUserMedia = () => ++requests === 1 ? permission.promise : Promise.resolve(native);
+  const preparation = voice.prepareInputDevices();
+  document.visibilityState = "hidden";
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  permission.resolve(preview);
+  await preparation.catch(() => {});
+  await nextTurn();
+  assert.equal(preview.track.readyState, "ended");
+  assert.equal(TestPeer.instances.at(-1).sender.track, native.track);
+  assert.equal(voice.backgroundCallActive.value, true);
+});
+
+test("WebRTC failure reuses the retained processed capture for compatibility audio", async () => {
+  const streams = [];
+  navigator.mediaDevices.getUserMedia = async () => { const stream = microphoneStream(); streams.push(stream); return stream; };
+  document.visibilityState = "hidden";
+  const { peer, socket } = await connectWebRtc();
+  peer.connectionState = "failed";
+  peer.onconnectionstatechange();
+  await nextTurn();
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.equal(streams[0].track.readyState, "live");
+  assert.equal(streams.length, 1, "fallback must not re-acquire the microphone");
+  assert.equal(streams.at(-1).track.readyState, "live");
+  assert.ok(AudioContextStub.processors.length > 0);
+  assert.equal(voice.state.audioNoticeCode, "WEBRTC_FAILED");
+  assertCompatibilityAudio(socket);
+});
+
+test("a gateway without WebRTC retains compatibility capture automatically", async () => {
+  document.visibilityState = "hidden";
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await nextTurn();
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.ok(AudioContextStub.processors.length > 0);
+  assert.equal(TestPeer.instances.length, 0);
+});
+
+test("disconnect retires a pending native microphone permission request", async () => {
+  const pending = deferred();
+  navigator.mediaDevices.getUserMedia = () => pending.promise;
+  document.visibilityState = "hidden";
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await nextTurn();
+  voice.disconnect();
+  const stream = microphoneStream();
+  pending.resolve(stream);
+  await nextTurn();
+  assert.equal(stream.track.readyState, "ended");
+  assert.equal(TestPeer.instances.length, 0);
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("native remote playback does not wait for a suspended capture context to resume", async () => {
+  const { peer } = await connectWebRtc();
+  const context = AudioContextStub.instances.at(-1);
+  context.state = "suspended";
+  context.resume = () => new Promise(() => {});
+  let plays = 0;
+  const output = new TestAudioElement();
+  output.play = async () => { plays++; };
+  document.createElement = () => output;
+  peer.ontrack({ streams: [microphoneStream()] });
+  await nextTurn();
+  assert.equal(plays, 1);
+});
+
+test("OS playback resume and page restoration never unmute a native call", async () => {
+  const handlers = new Map();
+  navigator.mediaSession = { metadata: null, playbackState: "none", setActionHandler: (action, handler) => handlers.set(action, handler) };
+  navigator.audioSession = { type: "auto" };
+  document.visibilityState = "hidden";
+  const { peer } = await connectWebRtc();
+  const rawTrack = peer.sender.track;
+  handlers.get("pause")();
+  await nextTurn();
+  assert.equal(rawTrack.enabled, false);
+  handlers.get("play")();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(voice.microphoneMuted.value, true);
+  assert.equal(rawTrack.enabled, false);
+  handlers.get("togglemicrophone")();
+  assert.equal(rawTrack.enabled, true);
+  handlers.get("hangup")();
+  assert.equal(peer.connectionState, "closed");
+  assert.equal(navigator.audioSession.type, "auto");
+});
 
 test("an unadvertised WebRTC session stays on compatibility audio without a failure banner", async () => {
   const socket = await connect();
@@ -2268,14 +2597,15 @@ test("remote playback preserves member volume through output mute and decoder ov
   assert.equal(AudioContextStub.gains[1].gain.value, 0.5);
 });
 
-test("adaptive profile from connected switches playback without requiring CFT transport", async () => {
+test("adaptive profile from connected switches playback without requiring CFT transport", async t => {
+  t.mock.method(performance, "now", () => 1_000);
   const socket = await connect();
   socket.receive({ type: "connected", tsClientId: 1, voiceProfile: "adaptive", audioJitterMaxMs: 300, audioUplinkCodecs: ["pcm"] });
   await nextTurn();
   for (let index = 0; index < 5; index++) receiveAudio(socket);
   const decoder = AudioDecoderStub.instances.at(-1);
   const initialGain = AudioContextStub.gains.at(-1);
-  const chunks = Array.from({ length: 5 }, decodedChunk);
+  const chunks = Array.from({ length: 5 }, (_, index) => ({ ...decodedChunk(), timestamp: index * 20_000 }));
   for (const chunk of chunks) decoder.callbacks.output(chunk);
   assert.deepEqual(AudioContextStub.sources.map(source => Math.round(source.startedAt * 1_000)), [80, 100, 120, 140]);
   assert.equal(decoder.closed, 0);

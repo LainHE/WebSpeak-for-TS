@@ -14,6 +14,7 @@ import {
 import { createAudioSinkRouter } from "../voice/audio-sink.js";
 import { createAccompaniment, type AccompanimentErrorCode } from "../voice/accompaniment.js";
 import { createWebRtcTransport } from "../voice/webrtc-transport.js";
+import { createCallMediaSession } from "../services/call-media-session.js";
 import { createVoiceConnection } from "../voice/connection.js";
 import { createVoiceCommands } from "../voice/commands.js";
 import { createVoiceSessionState } from "../voice/session-state.js";
@@ -34,7 +35,7 @@ import type { ChatMessage } from "../../../src/shared/voice-models.js";
 import type { ClientCommandPayloads, ClientCommandType } from "../../../src/shared/client-commands.js";
 export type { ScreenShareStreamDescription as ScreenShareStream, ScreenShareViewerDescription as ScreenShareViewer, ScreenSharePeerSignal as ScreenShareSignal } from "../../../src/shared/screen-share.js";
 export type { ChannelMember, ChannelInfo, ChatMessage, ServerEvent, VoiceAudioBridgeStats } from "../../../src/shared/voice-models.js";
-import { computed, onBeforeUnmount, reactive, ref, shallowRef } from "vue";
+import { computed, onScopeDispose, reactive, ref, shallowRef, watch } from "vue";
 import { loadLocalPreferences, saveLocalPreferences } from "../services/local-persistence.js";
 
 export interface VoiceState {
@@ -271,6 +272,10 @@ export function useVoiceWebSocket() {
   let micStream: MediaStream | null = null;
   const microphoneCaptureFactory = createMicrophoneCaptureFactory();
   let microphoneCapture: MicrophoneCapture | null = null;
+  const backgroundCallAvailable = ref(false);
+  const backgroundCallActive = ref(false);
+  const backgroundCallInterrupted = ref(false);
+  let backgroundInputFailed = false;
   let pendingMicrophoneCapture: AbortController | null = null;
   const accompanimentActive = ref(false);
   const accompanimentSupported = ref(typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getDisplayMedia));
@@ -281,7 +286,7 @@ export function useVoiceWebSocket() {
     onActive(active) {
       const changed = accompanimentActive.value !== active;
       accompanimentActive.value = active;
-      if (changed && webrtc.active) sendCmd("setAccompanimentActive", { active });
+      if (changed && webrtc.active) sendCmd("setAccompanimentActive", { active: active && !backgroundCallActive.value });
     },
     onError: code => { accompanimentErrorCode.value = code; },
   });
@@ -399,7 +404,22 @@ export function useVoiceWebSocket() {
     },
     muted: () => microphoneMuted.value,
     inputVolume: () => inputVolume.value,
-    accompanimentActive: () => accompanimentActive.value,
+    accompanimentActive: () => accompanimentActive.value && !backgroundCallActive.value,
+    backgrounded: () => document.visibilityState !== "visible",
+    onInputRoute(native) {
+      const changed = backgroundCallActive.value !== native;
+      backgroundCallActive.value = native;
+      backgroundInputFailed = false;
+      syncCallMediaSession();
+      sessionTrace.record("call.input", { native, result: "applied" });
+      recordBackgroundCapture("input-route");
+      if (changed && webrtc.active) sendCmd("setAccompanimentActive", { active: accompanimentActive.value && !native });
+    },
+    onInputRouteError() {
+      backgroundInputFailed = true;
+      syncCallMediaSession();
+      sessionTrace.record("call.input", { result: "failed" });
+    },
     releaseAccompaniment: () => accompaniment.stop(),
     onLevel(rms, track) {
       micLevel.value = rms === null ? 0 : Math.min(1, rms * 6);
@@ -412,6 +432,7 @@ export function useVoiceWebSocket() {
       // stopped here as well, or WebRTC and WebSocket audio would mix.
       const switchingFromCompatibility = webRtcFailed || webRtcRetryCount > 0;
       webRtcFailed = false;
+      backgroundCallAvailable.value = true;
       state.webrtcReconnecting = false;
       webRtcRetryCount = 0;
       if (webRtcRetryTimer !== null) window.clearTimeout(webRtcRetryTimer);
@@ -422,6 +443,9 @@ export function useVoiceWebSocket() {
       clearAudioNotice("WEBRTC_RETRYING");
       sessionTrace.record("webrtc.media", { state: "active" });
       syncWebRtcMemberVolumes();
+      syncCallMediaSession();
+      recordBackgroundCapture("webrtc-ready");
+      syncAutomaticCallInput();
     },
     onConnectionState(stateName) { sessionTrace.record("webrtc.connection", { state: stateName }); },
     onIceCandidateError(errorCode, url) {
@@ -429,6 +453,9 @@ export function useVoiceWebSocket() {
     },
     async onFailure(reason, isCurrent) {
       if (!isCurrent()) return;
+      backgroundCallAvailable.value = false;
+      backgroundCallActive.value = false;
+      backgroundInputFailed = false;
       const switchingFromWebRtc = !webRtcFailed;
       const code = safeClientErrorCode(reason) || "WEBRTC_UNAVAILABLE";
       sessionTrace.record("webrtc.failed", { code });
@@ -473,7 +500,7 @@ export function useVoiceWebSocket() {
       setAudioNotice("WEBRTC_FAILED", webRtcFailureMessage(code));
     },
     playback: {
-      context: () => audioCtx,
+      context: () => null,
       volume: effectiveOutputVolume,
       onEndpoint(output) {
         if (!selectedOutputDeviceId.value || !output.setSinkId) return;
@@ -488,6 +515,96 @@ export function useVoiceWebSocket() {
       },
       onPlaying: syncAudioContextNotice,
     },
+  });
+  const callMediaSession = createCallMediaSession({
+    resume() {
+      // A media Play command resumes listening only. Unmuting needs an explicit
+      // microphone action, never a page visibility or system playback event.
+      outputMuted.value = false;
+      applyOutputVolume();
+      webrtc.resumePlayback();
+    },
+    pause() {
+      setMicrophoneMuted(true);
+      outputMuted.value = true;
+      applyOutputVolume();
+    },
+    toggleMicrophone: () => setMicrophoneMuted(!microphoneMuted.value),
+    hangup: () => disconnect(),
+    onEvent: (event, data) => sessionTrace.record(event, data),
+  });
+  function syncCallMediaSession(): void {
+    const track = micStream?.getAudioTracks()[0];
+    backgroundCallInterrupted.value = Boolean(backgroundCallAvailable.value && track
+      && !microphoneMuted.value && inputVolume.value > 0 && (track.muted || track.readyState !== "live" || backgroundInputFailed));
+    callMediaSession.sync({ active: state.connected && backgroundCallAvailable.value,
+      muted: microphoneMuted.value || inputVolume.value === 0,
+      microphoneReady: track?.readyState === "live",
+      outputMuted: outputMuted.value, title: serverInfo.value?.name || "WebSpeak" });
+  }
+  watch([() => state.connected, backgroundCallAvailable, microphoneMuted, inputVolume, outputMuted, serverInfo], syncCallMediaSession);
+  function recordBackgroundCapture(reason: string): void {
+    if (!state.connected || !backgroundCallAvailable.value) return;
+    const track = micStream?.getAudioTracks()[0];
+    const visibility = document.visibilityState ?? "unknown";
+    const peer = webrtc.peer;
+    const owner = voiceConnection.generation;
+    const requestedAtMs = Date.now();
+    sessionTrace.record("call.capture", { reason, visibility, userMuted: microphoneMuted.value,
+      enabled: track?.enabled ?? false, muted: track?.muted ?? false, track: track?.readyState ?? "missing",
+      native: backgroundCallActive.value, peer: peer?.connectionState ?? "missing" });
+    if (!peer?.getStats) return;
+    let sample: Promise<RTCStatsReport>;
+    try { sample = peer.getStats(); } catch { return; }
+    void sample.then(report => {
+      if (owner !== voiceConnection.generation || webrtc.peer !== peer || !backgroundCallAvailable.value) return;
+      report.forEach(raw => {
+        const stat = raw as unknown as Record<string, unknown>;
+        if ((stat.kind ?? stat.mediaType) !== "audio" || !["outbound-rtp", "media-source"].includes(String(stat.type))) return;
+        const number = (key: string) => typeof stat[key] === "number" && Number.isFinite(stat[key]) ? stat[key] as number : null;
+        sessionTrace.record("call.uplink", { reason, visibility, source: String(stat.type),
+          requestedAtMs, sampleTimestampMs: number("timestamp"),
+          packets: number("packetsSent"), bytes: number("bytesSent"),
+          levelPermille: number("audioLevel") === null ? null : number("audioLevel")! * 1000,
+          energyMicro: number("totalAudioEnergy") === null ? null : number("totalAudioEnergy")! * 1_000_000,
+          samplesDuration: number("totalSamplesDuration") });
+      });
+    }).catch(() => undefined);
+  }
+  function syncAutomaticCallInput(hidden = document.visibilityState !== "visible"): void {
+    if (!state.connected || !backgroundCallAvailable.value || !webrtc.peer) return;
+    if (hidden) { void webrtc.setBackgrounded(true); return; }
+    const peer = webrtc.peer, context = audioCtx, owner = voiceConnection.generation;
+    const restore = () => {
+      if (owner === voiceConnection.generation && webrtc.peer === peer && state.connected
+        && backgroundCallAvailable.value && document.visibilityState === "visible"
+        && context === audioCtx && context?.state === "running") void webrtc.setBackgrounded(false);
+    };
+    if (context?.state === "running") restore();
+    else if (context && context.state !== "closed") {
+      void webrtc.setBackgrounded(true);
+      try { void context.resume().then(restore).catch(() => undefined); } catch { /* keep native audio until a later gesture */ }
+    }
+  }
+  const resumeVisibleCall = () => {
+    if (!state.connected || !backgroundCallAvailable.value) return;
+    recordBackgroundCapture("visibility");
+    syncAutomaticCallInput();
+    if (document.visibilityState === "visible") {
+      syncCallMediaSession();
+      callMediaSession.refresh();
+      webrtc.resumePlayback();
+    }
+  };
+  const backgroundPageHide = () => syncAutomaticCallInput(true);
+  document.addEventListener("visibilitychange", resumeVisibleCall);
+  window.addEventListener("pageshow", resumeVisibleCall);
+  window.addEventListener("pagehide", backgroundPageHide);
+  onScopeDispose(() => {
+    callMediaSession.dispose();
+    document.removeEventListener("visibilitychange", resumeVisibleCall);
+    window.removeEventListener("pageshow", resumeVisibleCall);
+    window.removeEventListener("pagehide", backgroundPageHide);
   });
 
   function webRtcCarriesAudio(): boolean {
@@ -505,7 +622,7 @@ export function useVoiceWebSocket() {
     presentation({ peer }) {
       return {
         microphoneMuted: microphoneMuted.value,
-        microphoneReady: Boolean(micStream?.getAudioTracks().some(track => track.readyState === "live")),
+        microphoneReady: Boolean(micStream?.getAudioTracks().some(track => track.readyState === "live" && !track.muted)),
         microphonePermission: audioPermission.value,
         playbackState: peer && !webRtcFailed
           ? webrtc.output ? webrtc.output.paused ? "paused" : "playing" : "unavailable"
@@ -671,7 +788,7 @@ export function useVoiceWebSocket() {
 
   /** A suspended AudioContext silently swallows capture: say so instead of pretending. */
   function syncAudioContextNotice(): void {
-    if (audioCtx && audioCtx.state === "suspended") {
+    if (!backgroundCallActive.value && audioCtx && audioCtx.state === "suspended") {
       setAudioNotice("AUDIO_CONTEXT_SUSPENDED", "浏览器的音频处理被暂停（需要一次页面交互），麦克风与扬声器可能无声：请点击页面任意位置后重试");
     } else {
       clearAudioNotice("AUDIO_CONTEXT_SUSPENDED");
@@ -844,9 +961,10 @@ export function useVoiceWebSocket() {
     pendingMicrophoneCapture?.abort();
     const controller = new AbortController();
     pendingMicrophoneCapture = controller;
+    syncCallMediaSession();
     const ctx = getAudioCtx();
     const assertCurrent = (): void => {
-      if (generation !== microphoneGeneration || audioCtx !== ctx || controller.signal.aborted) throw new CancelledMediaOperation();
+      if (generation !== microphoneGeneration || (ctx && audioCtx !== ctx) || controller.signal.aborted) throw new CancelledMediaOperation();
     };
     let nextStream: MediaStream | null = null;
     let nextCapture: MicrophoneCapture | null = null;
@@ -854,8 +972,8 @@ export function useVoiceWebSocket() {
     const requestedMode = noiseSuppressionMode.value;
     let plan = resolveDenoisePlan({
       mode: requestedMode,
-      sampleRate: ctx.sampleRate,
-      workletSupported: audioWorkletSupported(ctx),
+      sampleRate: ctx?.sampleRate ?? 48_000,
+      workletSupported: audioWorkletSupported(ctx!),
     });
     try {
       if (isNeuralDenoiseEngine(plan.engine)) {
@@ -863,7 +981,7 @@ export function useVoiceWebSocket() {
           // Probe the model before asking for the microphone: if it loads, the
           // constraint below keeps browser NS off; if it fails, we still get
           // browser denoising without a second permission prompt.
-          await microphoneCaptureFactory.preload(ctx, plan.engine);
+          await microphoneCaptureFactory.preload(ctx!, plan.engine);
           assertCurrent();
         } catch {
           assertCurrent();
@@ -877,13 +995,13 @@ export function useVoiceWebSocket() {
       }
       nextStream = await requestMediaBeforeAudioResume(
         () => navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(plan) }),
-        () => ctx.state === "suspended" ? ctx.resume() : Promise.resolve(),
+        () => ctx?.state === "suspended" ? ctx.resume() : Promise.resolve(),
       );
       assertCurrent();
       audioPermission.value = "granted";
       factoryOwnsStream = true;
       nextCapture = await microphoneCaptureFactory.prepare({
-        context: ctx, stream: nextStream, signal: controller.signal, assertCurrent,
+        context: ctx!, stream: nextStream, signal: controller.signal, assertCurrent,
         plan, volume: inputVolume.value, onSamples: handleCaptureChunk,
       });
       assertCurrent();
@@ -892,9 +1010,18 @@ export function useVoiceWebSocket() {
       stopMicrophone(false);
       micStream = nextStream;
       microphoneCapture = nextCapture;
+      backgroundCallInterrupted.value = false;
+      sessionTrace.record("microphone.route", { native: false });
       const microphoneTrack = nextStream.getAudioTracks()[0];
       if (microphoneTrack) {
-        const recordTrack = (stateName: string) => sessionTrace.record("microphone.track", { state: stateName, muted: microphoneTrack.muted });
+        const recordTrack = (stateName: string) => {
+          if (micStream !== nextStream) return;
+          sessionTrace.record("microphone.track", { state: stateName, muted: microphoneTrack.muted, enabled: microphoneTrack.enabled });
+          if (backgroundCallAvailable.value) {
+            syncCallMediaSession();
+            recordBackgroundCapture(stateName);
+          }
+        };
         recordTrack(microphoneTrack.readyState);
         microphoneTrack.addEventListener("mute", () => recordTrack("mute"));
         microphoneTrack.addEventListener("unmute", () => recordTrack("unmute"));
@@ -905,7 +1032,7 @@ export function useVoiceWebSocket() {
         requested: nextCapture.processing.requestedEngine,
         active: nextCapture.processing.engine,
         fallback: nextCapture.processing.fallback ?? "",
-        sampleRate: ctx.sampleRate,
+        sampleRate: ctx?.sampleRate ?? 48_000,
       });
       nextCapture.setVolume(inputVolume.value);
       nextCapture.activate();
@@ -913,6 +1040,7 @@ export function useVoiceWebSocket() {
       // if device enumeration or WebRTC negotiation is still in progress.
       committedInputDeviceId = selectedInputDeviceId.value;
       committedNoiseSuppressionMode = requestedMode;
+      syncCallMediaSession();
       clearMicrophoneError();
     } catch (error) {
       nextCapture?.dispose();
@@ -930,7 +1058,7 @@ export function useVoiceWebSocket() {
 
   // 导出给 WebClient：开麦前先 await 此函数完成真实采集，避免出现“假成功”
   async function ensureMicrophone(): Promise<void> {
-    if (microphoneStartPromise) return microphoneStartPromise;
+    if (microphoneStartPromise) await microphoneStartPromise;
     if (micStream) return;
     if (!microphoneStartPromise) {
       const generation = microphoneGeneration + 1;
@@ -964,6 +1092,10 @@ export function useVoiceWebSocket() {
   }
 
   async function startAccompaniment(): Promise<void> {
+    if (backgroundCallActive.value) {
+      accompanimentErrorCode.value = "backgroundMode";
+      throw new DOMException("Accompaniment is unavailable in native call mode", "NotSupportedError");
+    }
     await accompaniment.start();
   }
 
@@ -1005,6 +1137,7 @@ export function useVoiceWebSocket() {
     if (micStream) sessionTrace.record("microphone.track", { state: "released" });
     microphoneCapture?.dispose();
     microphoneCapture = null;
+    backgroundCallInterrupted.value = false;
     webrtc.releaseInput();
     micStream = null;
     if (closeContext) {
@@ -1250,6 +1383,10 @@ export function useVoiceWebSocket() {
     voiceIceTransportPolicyBase = "all";
     screenShare.stopTransport(sendScreenStop);
     webrtc.stop();
+    backgroundCallAvailable.value = false;
+    backgroundCallActive.value = false;
+    backgroundInputFailed = false;
+    callMediaSession.dispose();
     remotePlayback.clearAll();
     webRtcAvailable = false;
     webRtcFailed = false;
@@ -1307,6 +1444,9 @@ export function useVoiceWebSocket() {
         sendCmd("setMicrophoneMuted", { muted: microphoneMuted.value });
         screenShare.setIceServers(msg.screenShareIceServers);
         webRtcStunServer = msg.webRtcStunServer ?? "";
+        backgroundCallAvailable.value = msg.webrtcAvailable === true && typeof RTCPeerConnection !== "undefined";
+        sessionTrace.record("call.background", { automatic: true, available: backgroundCallAvailable.value });
+        syncCallMediaSession();
         voiceIceServers = msg.voiceIceServers ?? [];
         voiceIceTransportPolicy = msg.voiceIceTransportPolicy ?? "all";
         voiceIceTransportPolicyBase = voiceIceTransportPolicy;
@@ -1585,6 +1725,7 @@ export function useVoiceWebSocket() {
   }
 
   function setAway(away: boolean, message = ""): void {
+    sessionTrace.record("teamspeak.away.request", { away });
     sendCmd("setAway", { away, message: message.trim().slice(0, 200) });
   }
 
@@ -1775,7 +1916,7 @@ export function useVoiceWebSocket() {
     void saveAudioPreferences();
   }
 
-  onBeforeUnmount(() => sessionTrace.dispose());
+  onScopeDispose(() => { disconnect(); sessionTrace.dispose(); });
 
   return {
     pluginSession,
@@ -1791,6 +1932,9 @@ export function useVoiceWebSocket() {
     serverEvents,
     pokeNotifications,
     microphoneMuted,
+    backgroundCallAvailable,
+    backgroundCallActive,
+    backgroundCallInterrupted,
     noiseSuppressionEnabled,
     noiseSuppressionMode,
     noiseSuppressionLevel,
