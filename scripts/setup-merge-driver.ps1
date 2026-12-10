@@ -45,7 +45,8 @@ $UPSTREAM_BRANCH = 'master'
 $requiredRules = @(
     '.github/workflows/docker-publish.yml merge=ours',
     '.github/workflows/sync-upstream.yml merge=ours',
-    'web/src/components/web-client/WebClientHeader.vue merge=ours'
+    'web/src/components/web-client/WebClientHeader.vue merge=ours',
+    '.gitattributes merge=union'
 )
 
 function Write-Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }

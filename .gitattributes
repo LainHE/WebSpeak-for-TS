@@ -6,4 +6,9 @@
 .github/workflows/docker-publish.yml merge=ours
 .github/workflows/sync-upstream.yml merge=ours
 
+# 本文件自身用 git 内置的 union 驱动合并：双方各自追加规则时自动取并集，
+# 避免上游也新增 .gitattributes 时出现 add/add 冲突（那条路径下 merge=ours 不会被调用）。
+# union 是内置驱动，无需注册 merge.union.driver。
+.gitattributes merge=union
+
 web/src/components/web-client/WebClientHeader.vue merge=ours

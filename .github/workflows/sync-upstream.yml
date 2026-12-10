@@ -1,9 +1,12 @@
 # 定期把上游 EchoSixHIYA/WebSpeak-client-for-TeamSpeak 的改动合并进本 fork。
 #
 # 安全原则：只有在「能干净合并 + 构建能通过」时才推送。
-#   - 冲突：中止合并、不动 master，开 issue 等人处理
-#   - 构建失败：不推送，开 issue 留证
+#   - 冲突：中止合并、不动 master，写 job summary 并让 job 明确失败
+#   - 构建失败：不推送，写 job summary 并让 job 明确失败
 #   - 全程不使用 force push，不会覆盖或静默丢弃本仓库的客制化
+#   - 不依赖仓库 Issues 功能：Issues 被禁用时 API 返回 410，会把流程带成
+#     「Unhandled error」。因此失败结论只写 job summary + annotation；
+#     Issues 若启用，才额外建/评论 issue 作为通知（失败也不影响结论）。
 #
 # 客制化保护依赖仓库根的 .gitattributes（merge=ours），
 # 该驱动不是 git 内置的，所以每个 job 里都必须先执行
@@ -64,9 +67,11 @@ jobs:
           git config merge.ours.driver true
 
           # 守护检查：客制化保护规则一旦丢失，宁可不合并
-          test "$(grep -Fc 'merge=ours' .gitattributes)" -ge 2
+          test "$(grep -Fc 'merge=ours' .gitattributes)" -ge 3
           grep -Fq '.github/workflows/docker-publish.yml merge=ours' .gitattributes
           grep -Fq 'web/src/components/web-client/WebClientHeader.vue merge=ours' .gitattributes
+          grep -Fq '.github/workflows/sync-upstream.yml merge=ours' .gitattributes
+          grep -Fq '.gitattributes merge=union' .gitattributes
           echo "客制化保护规则校验通过"
 
       - name: Fetch upstream
@@ -184,10 +189,11 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Open or update issue when manual action is needed
+      - name: Notify via issue when possible
         if: >-
           always()
           && (steps.merge.outputs.state == 'conflict' || steps.build.outcome == 'failure')
+        continue-on-error: true
         uses: actions/github-script@v7
         env:
           NEW_COMMITS: ${{ steps.upstream.outputs.new_commits }}
@@ -196,63 +202,123 @@ jobs:
           CONFLICT_FILES: ${{ steps.merge.outputs.conflicts }}
         with:
           script: |
-            const title = '上游同步需要人工处理';
-            const mergeState = process.env.MERGE_STATE;
-            const reason = mergeState === 'conflict'
-              ? `合并 \`upstream/master\` 时出现冲突，已中止合并，\`master\` 未被改动。`
-              : `合并后构建校验失败，已阻止推送，\`master\` 未被改动。`;
-            const body = [
-              reason,
-              '',
-              `- 上游提交：\`${process.env.UPSTREAM_SHA || '未知'}\``,
-              `- 待合并提交数：${process.env.NEW_COMMITS || '未知'}`,
-              mergeState === 'conflict' ? `- 冲突文件：${process.env.CONFLICT_FILES || '见运行日志'}` : null,
-              '',
-              '处理方式：在本地执行 `git fetch upstream && git merge upstream/master`，',
-              '人工解决后再推送；确认 `docker-publish.yml` 的 `IMAGE_NAME` 仍是 `ghcr.io/lainhe/webspeak`，',
-              '`WebClientHeader.vue` 的客制化按钮仍保留。',
-              '',
-              `运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            ].filter(Boolean).join('\n');
+            // Issues 可能被仓库禁用（GitHub 返回 410），通知失败不得改变同步结论
+            try {
+              const { data: repoInfo } = await github.rest.repos.get({
+                owner: context.repo.owner, repo: context.repo.repo,
+              });
+              if (!repoInfo.has_issues) {
+                core.warning('仓库未启用 Issues，跳过 issue 通知；结论已写入 job summary');
+                return;
+              }
 
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
-            });
-            const existing = issues.find((issue) => issue.title === title && !issue.pull_request);
-            if (existing) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: existing.number, body,
+              const title = '上游同步需要人工处理';
+              const mergeState = process.env.MERGE_STATE;
+              const reason = mergeState === 'conflict'
+                ? `合并 \`upstream/master\` 时出现冲突，已中止合并，\`master\` 未被改动。`
+                : `合并后构建校验失败，已阻止推送，\`master\` 未被改动。`;
+              const body = [
+                reason,
+                '',
+                `- 上游提交：\`${process.env.UPSTREAM_SHA || '未知'}\``,
+                `- 待合并提交数：${process.env.NEW_COMMITS || '未知'}`,
+                mergeState === 'conflict' ? `- 冲突文件：${process.env.CONFLICT_FILES || '见运行日志'}` : null,
+                '',
+                '处理方式：在本地执行 `git fetch upstream && git merge upstream/master`，',
+                '人工解决后再推送；确认 `docker-publish.yml` 的 `IMAGE_NAME` 仍是 `ghcr.io/lainhe/webspeak`，',
+                '`WebClientHeader.vue` 的客制化按钮仍保留。',
+                '',
+                `运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              ].filter(Boolean).join('\n');
+
+              const { data: issues } = await github.rest.issues.listForRepo({
+                owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
               });
-              core.info(`已追加评论到 issue #${existing.number}`);
-            } else {
-              const { data: created } = await github.rest.issues.create({
-                owner: context.repo.owner, repo: context.repo.repo,
-                title, body,
-              });
-              core.info(`已创建 issue #${created.number}`);
+              const existing = issues.find((issue) => issue.title === title && !issue.pull_request);
+              if (existing) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: existing.number, body,
+                });
+                core.info(`已追加评论到 issue #${existing.number}`);
+              } else {
+                const { data: created } = await github.rest.issues.create({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  title, body,
+                });
+                core.info(`已创建 issue #${created.number}`);
+              }
+            } catch (error) {
+              core.warning(`issue 通知失败（不影响同步结论）：${error.message}`);
             }
+
+      - name: Fail when manual action is needed
+        if: >-
+          always()
+          && (steps.merge.outputs.state == 'conflict' || steps.build.outcome == 'failure')
+        env:
+          MERGE_STATE: ${{ steps.merge.outputs.state }}
+          CONFLICT_FILES: ${{ steps.merge.outputs.conflicts }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.upstream_sha }}
+          NEW_COMMITS: ${{ steps.upstream.outputs.new_commits }}
+        run: |
+          set -uo pipefail
+          if [ "${MERGE_STATE}" = "conflict" ]; then
+            REASON="合并冲突：${CONFLICT_FILES:-见运行日志}"
+          else
+            REASON="合并后构建校验失败，已阻止推送"
+          fi
+
+          # 用 annotation 让失败原因直接显示在 Actions 页面顶部
+          echo "::error title=上游同步中断::${REASON}（上游 ${UPSTREAM_SHA:-未知}，待合并 ${NEW_COMMITS:-0} 个提交）。master 未被改动。"
+
+          {
+            echo
+            echo "### 结论：需要人工处理，本次未推送"
+            echo
+            echo "- 原因：${REASON}"
+            echo "- 上游提交：\`${UPSTREAM_SHA:-未知}\`，待合并 ${NEW_COMMITS:-0} 个提交"
+            echo "- master 状态：未改动（合并已中止 / 推送已跳过）"
+            echo "- 本地修复：\`git fetch upstream && git merge upstream/master\` → 解决冲突 → 构建通过后推送"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 显式以失败退出，避免「冲突被静默当成成功」
+          exit 1
 
       - name: Close stale sync issue after success
         if: steps.push.outputs.pushed == 'true'
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
           script: |
-            const title = '上游同步需要人工处理';
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
-            });
-            for (const issue of issues) {
-              if (issue.title === title && !issue.pull_request) {
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner, repo: context.repo.repo,
-                  issue_number: issue.number,
-                  body: `本次上游同步已成功完成，自动关闭该 issue。运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-                });
-                await github.rest.issues.update({
-                  owner: context.repo.owner, repo: context.repo.repo,
-                  issue_number: issue.number, state: 'closed',
-                });
-                core.info(`已关闭 issue #${issue.number}`);
+            // 仓库可能未启用 Issues，这里同样容错，避免成功路径被 410 拖成失败
+            try {
+              const { data: repoInfo } = await github.rest.repos.get({
+                owner: context.repo.owner, repo: context.repo.repo,
+              });
+              if (!repoInfo.has_issues) {
+                core.info('仓库未启用 Issues，无需关闭同步 issue');
+                return;
               }
+
+              const title = '上游同步需要人工处理';
+              const { data: issues } = await github.rest.issues.listForRepo({
+                owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
+              });
+              for (const issue of issues) {
+                if (issue.title === title && !issue.pull_request) {
+                  await github.rest.issues.createComment({
+                    owner: context.repo.owner, repo: context.repo.repo,
+                    issue_number: issue.number,
+                    body: `本次上游同步已成功完成，自动关闭该 issue。运行记录：${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                  });
+                  await github.rest.issues.update({
+                    owner: context.repo.owner, repo: context.repo.repo,
+                    issue_number: issue.number, state: 'closed',
+                  });
+                  core.info(`已关闭 issue #${issue.number}`);
+                }
+              }
+            } catch (error) {
+              core.warning(`关闭 issue 失败（不影响同步结论）：${error.message}`);
             }

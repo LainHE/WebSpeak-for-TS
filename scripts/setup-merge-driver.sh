@@ -55,6 +55,7 @@ done <<'RULES'
 .github/workflows/docker-publish.yml merge=ours
 .github/workflows/sync-upstream.yml merge=ours
 web/src/components/web-client/WebClientHeader.vue merge=ours
+.gitattributes merge=union
 RULES
 
 echo "==> 检查 merge.ours.driver"
