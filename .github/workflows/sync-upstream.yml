@@ -22,9 +22,9 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 只尝试合并和构建，不推送到 master
+        description: 只尝试合并和构建，不推送到 master（默认开启，避免误推送）
         type: boolean
-        default: false
+        default: true
       skip_build_check:
         description: 跳过构建校验（构建环境本身出问题时的逃生口）
         type: boolean
