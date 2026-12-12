@@ -886,8 +886,8 @@
       <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.workspace.overlay"></div>
     </div>
 
-    <PluginPanel :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" :toolbar-target="skinPluginToolbar?.element ?? pluginToolbarTarget" :rail-target="resolvedPluginRailTarget" :presentation="skinPluginToolbar?.presentation ?? (OFFICIAL_SKIN_IDS.has(activeSkinId) ? 'drawer-below' : 'dialog')" />
-    <HostChrome :language="language" :connected="voiceState.connected" :plugin-library-available="voiceState.connected && Boolean(pluginSession)" />
+    <PluginPanel :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" :toolbar-target="skinPluginToolbar?.element ?? pluginToolbarTarget" :rail-target="resolvedPluginRailTarget" :presentation="skinPluginToolbar?.presentation ?? (pluginToolbarTarget ? 'drawer-below' : 'dialog')" />
+    <HostChrome :language="language" :connected="voiceState.connected" :plugin-library-available="voiceState.connected && Boolean(pluginSession)" :skin-launcher-mounted="Boolean(skinPluginToolbar)" :skin-surface-active="skinPluginSurfaceActive || skinRuntimePluginSurfaceActive" />
     <IdentityImportDialog
       v-if="identityImportOpen"
       v-model="identityImportText"
@@ -958,6 +958,8 @@
       :model="audioSettingsState"
       :controls="audioControls"
       :microphone-error="voiceState.microphoneError"
+      :platform="platformProfile"
+      @update:accompaniment-while-hidden="setAccompanimentWhileHidden"
       :t="t"
       :localized-message="localizedMessage"
       :range-style="rangeStyle"
@@ -1024,7 +1026,6 @@ import { useWebClientChannels, type TreeChannel } from "../composables/useWebCli
 import { useWebClientConnection } from "../composables/useWebClientConnection.js";
 import { useWebClientMembers } from "../composables/useWebClientMembers.js";
 import PluginPanel from "../components/PluginPanel.vue";
-import { OFFICIAL_SKIN_IDS } from "../services/instance-authorization.js";
 import HostChrome from "../components/HostChrome.vue";
 import InstanceAuthorization from '../components/InstanceAuthorization.vue';
 import WorkspaceInviteDialog from "../components/web-client/WorkspaceInviteDialog.vue";
@@ -1044,12 +1045,18 @@ import { BUILTIN_DARK_SKIN, BUILTIN_LIGHT_SKIN } from "../services/skin-runtime.
 import { applyTheme, getStoredTheme, type ThemeMode } from "../services/theme.js";
 import { createScreenWakeLockController, getScreenWakeLockApi, type ScreenWakeLockController, type ScreenWakeLockSnapshot } from "../services/screen-wake-lock.js";
 import { createMobileAwayController, type MobileAwayController } from "../services/mobile-away.js";
+import { resolvePlatform, readPlatformSignals, type PlatformProfile } from "../services/platform-profile.js";
 import { createSkinPluginQuickServerProjection, safeSkinServerDisplayName } from "../services/skin-plugin-context.js";
 import { resolveSkinMessages } from "../services/skin-content.js";
 import { loadSkinPluginAuthoringDocument } from "../services/skin-plugin-authoring.js";
 import type { SkinPluginDocument, SkinPluginWidgetOptions } from "../../../src/shared/skin-plugin.js";
 import { combineTeamSpeakTarget, DEFAULT_TEAM_SPEAK_PORT, isValidTeamSpeakPort, splitTeamSpeakTarget } from "../services/teamspeak-target.js";
 
+// Platform profile shared by the voice composable and the settings UI, so both sides
+// agree on desktop vs mobile/shell (external review I3). Declared before the composable
+// because the composable receives it as a lazy accessor rather than a frozen value; the
+// server's `mobile` flag is folded in below, once the public config has been loaded.
+const platformProfile = shallowRef<PlatformProfile>(resolvePlatform(readPlatformSignals()));
 const {
   state: voiceState,
   serverInfo: voiceServerInfo,
@@ -1059,6 +1066,7 @@ const {
   channels,
   chatMessages,
   serverEvents,
+  channelActivity,
   pokeNotifications,
   microphoneMuted,
   backgroundCallAvailable,
@@ -1095,6 +1103,8 @@ const {
   toggleOutputMute,
   setVoxThreshold,
   setNotificationVolume,
+  notificationSoundsEnabled,
+  setNotificationSoundsEnabled,
   prepareInputDevices,
   refreshAudioDevices,
   setInputDevice,
@@ -1102,6 +1112,7 @@ const {
   startMicrophoneTest,
   stopMicrophoneTest,
   playNotification,
+  preloadChannelSounds,
   connect,
   reconnectNow,
   reconnectWebRtc,
@@ -1118,6 +1129,8 @@ const {
   setMicrophoneMuted,
   accompanimentActive,
   accompanimentErrorCode,
+  accompanimentWhileHidden,
+  setAccompanimentWhileHidden,
   screenShareStreams,
   screenShareActive,
   screenShareStarting,
@@ -1141,7 +1154,7 @@ const {
   createInvite,
   measureVoiceAudioStatus,
   sessionTrace,
-} = useVoiceWebSocket();
+} = useVoiceWebSocket({ platform: () => platformProfile.value });
 const performance = useWebClientPerformance(computed(() => voiceState.connected), measureVoiceAudioStatus, sessionTrace);
 const { panelOpen: performancePanelOpen } = performance;
 
@@ -1199,7 +1212,7 @@ const pluginToolbarTarget = ref<HTMLElement | null>(null);
 const pluginRailTarget = ref<HTMLElement | null>(null);
 const skinPluginToolbar = shallowRef<{ element: HTMLElement; presentation: NonNullable<SkinPluginWidgetOptions["pluginPresentation"]> } | null>(null);
 const skinPluginRail = shallowRef<{ element: HTMLElement } | null>(null);
-// Prefer a skin-provided rail mount. Fall back to the official left favorites
+// Prefer a skin-provided rail mount. Fall back to the host left favorites
 // rail host only while that default shell node is still mounted; placing
 // voice.plugin-launcher must not clear the rail by itself.
 const resolvedPluginRailTarget = computed(() => resolvePluginRailTarget(
@@ -1256,6 +1269,12 @@ const {
   localizedWelcomeText,
   loadPublicConfig,
 } = useWebClientPublicConfig({ serverHost, serverPort, accelerationRelayId, language, t });
+// Fold the server's `mobile` flag into the same profile the voice path reads. This is
+// the one signal the browser cannot supply by itself, and it only exists after the
+// public config loads, so the update has to land in the shared ref (external review I3).
+watch(mobileMode, () => {
+  platformProfile.value = resolvePlatform(readPlatformSignals({ publicConfigMobile: mobileMode.value }));
+});
 const themeMode = ref<ThemeMode>(getStoredTheme());
 applyTheme(themeMode.value);
 const publicSkin = usePublicSkin({ activeSkin, themeMode, appVersion: () => appVersion.value });
@@ -1312,6 +1331,7 @@ const audioControls = useWebClientAudioControls({
   setOutputVolume,
   setVoxThreshold,
   setNotificationVolume,
+  setNotificationSoundsEnabled,
   setInputDevice,
   setOutputDevice,
   setMicrophoneMuted,
@@ -1350,10 +1370,12 @@ const audioSettingsState = {
   outputVolume,
   voxThreshold,
   notificationVolume,
+  notificationSoundsEnabled,
   micLevel,
   microphoneTestActive,
   testAudioUrl,
   testAudioDryUrl,
+  accompanimentWhileHidden,
 };
 
 
@@ -2174,6 +2196,10 @@ watch(() => pokeNotifications.length, (length, previousLength) => {
   playNotification("poke");
   if (typeof Notification !== "undefined" && Notification.permission === "granted") new Notification(t("poke"), { body: `${latest.invokerName}: ${latest.message || t("pokedYou")}` });
 });
+watch(() => channelActivity[channelActivity.length - 1], (latest, previous) => {
+  if (!latest || latest === previous) return;
+  playNotification(latest.kind, latest.cause);
+});
 watch(rememberIdentity, (remember) => {
   localStorage.setItem("webspeak:remember-identity", remember ? "1" : "0");
   if (!remember) {
@@ -2191,6 +2217,7 @@ watch(() => voiceState.connected, (connected) => {
   favoriteSwitchFailed.value = false;
   favoriteSwitchError.value = "";
   playNotification("connected");
+  preloadChannelSounds();
   recordCurrentServer();
 });
 watch(voiceServerInfo, (server) => {

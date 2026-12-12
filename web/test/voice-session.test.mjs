@@ -6,6 +6,8 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "vite";
 import { computed, effectScope, nextTick, ref } from "vue";
 import { encodeVoiceBatch } from "../../src/shared/voice-audio.ts";
+import { channelSoundUrl, channelSoundUrlFor, CHANNEL_SOUND_URLS, loadChannelSoundManifest } from "../src/voice/notification-sounds.ts";
+import { existsSync } from "node:fs";
 
 // Exercise the actual composable and shared wire parser. Only browser/network
 // boundaries are simulated; these tests make no claim about real audio quality.
@@ -139,6 +141,7 @@ class AudioContextStub extends EventTarget {
   }
   createGain() { const node = new AudioNodeStub(); AudioContextStub.gains.push(node); return node; }
   createAnalyser() { throw new Error("Analyser unavailable"); }
+  async decodeAudioData() { return { duration: 1 }; }
   createBuffer(channels, frames, sampleRate) { return { duration: frames / sampleRate, copyToChannel() {} }; }
   createBufferSource() { const node = new AudioSourceStub(); AudioContextStub.sources.push(node); return node; }
   createScriptProcessor() { const node = new AudioNodeStub(); AudioContextStub.processors.push(node); return node; }
@@ -212,12 +215,57 @@ let useWebClientI18n;
 let useWebClientChat;
 let useWebClientChannels;
 let webClientTranslations;
+let resolvePlatform;
+let readPlatformSignals;
 let voice;
 let voiceScope;
 const savedGlobals = new Map();
 function replaceGlobal(name, value) {
   if (!savedGlobals.has(name)) savedGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
   Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+}
+
+// Platform signals exposed on the test navigator. The default mirrors the
+// mobile branch so the existing mobile assertions keep their behavior;
+// `createVoiceWithPlatform` rebuilds the composable with an explicit platform
+// injection for the desktop cases (see IMPLEMENTATION_CONTRACT §7).
+const PLATFORM_SIGNALS = {
+  mobile: {
+    userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+    platform: "Android",
+    maxTouchPoints: 5,
+  },
+  desktop: {
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    platform: "Win32",
+    maxTouchPoints: 0,
+  },
+};
+let testPlatform;
+
+function applyPlatformSignals(profile) {
+  Object.assign(navigator, PLATFORM_SIGNALS[profile]);
+}
+
+function createVoiceWithPlatform(profile) {
+  testPlatform = profile;
+  voice?.stopMicrophoneTest();
+  voice?.disconnect();
+  voiceScope?.stop();
+  voiceScope = effectScope();
+  voice = voiceScope.run(() => useVoiceWebSocket({ platform: profile }));
+  applyPlatformSignals(profile);
+}
+
+// Mirrors WebClient: the platform arrives as an accessor over a shared profile, so the
+// composable must read it at use time instead of capturing it when it is created.
+function createVoiceWithAccessor(getter) {
+  testPlatform = undefined;
+  voice?.stopMicrophoneTest();
+  voice?.disconnect();
+  voiceScope?.stop();
+  voiceScope = effectScope();
+  voice = voiceScope.run(() => useVoiceWebSocket({ platform: getter }));
 }
 
 before(async () => {
@@ -236,6 +284,7 @@ before(async () => {
   ({ useWebClientChat } = await vite.ssrLoadModule("/src/composables/useWebClientChat.ts"));
   ({ useWebClientChannels } = await vite.ssrLoadModule("/src/composables/useWebClientChannels.ts"));
   ({ webClientTranslations } = await vite.ssrLoadModule("/src/i18n/web-client.ts"));
+  ({ resolvePlatform, readPlatformSignals } = await vite.ssrLoadModule("/src/services/platform-profile.ts"));
 });
 
 beforeEach(() => {
@@ -245,6 +294,7 @@ beforeEach(() => {
   TestPeer.connectOnAnswer = true;
   AudioContextStub.processors.length = 0;
   AudioContextStub.instances.length = 0;
+  AudioContextStub.prototype.decodeAudioData = async () => ({ duration: 1 });
   AudioContextStub.sources.length = 0;
   AudioContextStub.gains.length = 0;
   AudioContextStub.mediaSources.length = 0;
@@ -280,13 +330,17 @@ beforeEach(() => {
   replaceGlobal("localStorage", { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key) });
   replaceGlobal("EncodedAudioChunk", class { constructor(init) { Object.assign(this, init); } });
   replaceGlobal("HTMLMediaElement", class {});
-  replaceGlobal("navigator", { mediaDevices: {
-    getDisplayMedia: async () => displayStream(),
-    getUserMedia: async () => microphoneStream(),
-    enumerateDevices: async () => [],
-  } });
+  testPlatform = undefined;
+  replaceGlobal("navigator", {
+    mediaDevices: {
+      getDisplayMedia: async () => displayStream(),
+      getUserMedia: async () => microphoneStream(),
+      enumerateDevices: async () => [],
+    },
+    ...PLATFORM_SIGNALS.mobile,
+  });
   voiceScope = effectScope();
-  voice = voiceScope.run(() => useVoiceWebSocket());
+  voice = voiceScope.run(() => useVoiceWebSocket(testPlatform ? { platform: testPlatform } : undefined));
 });
 
 afterEach(() => {
@@ -415,6 +469,146 @@ test("explicit disconnect and replacement target clear all session history and n
   assert.equal(voice.serverEvents, history);
   assert.equal(voice.pokeNotifications, pokes);
   assert.equal(pokes.length, 0);
+});
+
+test("channel entry and exit events feed transient channel activity only from live messages", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected",
+    tsClientId: 1,
+    serverEventLog: [{ id: "history-1", kind: "channelEnter", message: "Historic entry", timestamp: 1 }],
+  });
+  assert.equal(voice.channelActivity.length, 0, "replayed history must not chime");
+  socket.receive({ type: "serverEvent", event: { id: "event-1", kind: "channelEnter", message: "Into Lobby", timestamp: 2, cause: "connection" } });
+  socket.receive({ type: "serverEvent", event: { id: "event-2", kind: "channelExit", message: "Out of Lobby", timestamp: 3, cause: "switch" } });
+  socket.receive({ type: "serverEvent", event: { id: "event-3", kind: "joined", message: "Joined server", timestamp: 4 } });
+  assert.deepEqual(voice.channelActivity.map(item => item.kind), ["channelEnter", "channelExit"]);
+  assert.deepEqual(voice.channelActivity.map(item => item.cause), ["connection", "switch"]);
+  voice.disconnect();
+  assert.equal(voice.channelActivity.length, 0);
+});
+
+test("channel prompts map to the bundled TeamSpeak zh-CN sounds", () => {
+  assert.equal(channelSoundUrl("channelEnter", "connection"), "/sounds/ts3-zh/channel-enter.wav");
+  assert.equal(channelSoundUrl("channelEnter", "switch"), "/sounds/ts3-zh/channel-enter.wav");
+  assert.equal(channelSoundUrl("channelEnter"), "/sounds/ts3-zh/channel-enter.wav");
+  assert.equal(channelSoundUrl("channelExit", "connection"), "/sounds/ts3-zh/channel-disconnect.wav");
+  assert.equal(channelSoundUrl("channelExit", "switch"), "/sounds/ts3-zh/channel-exit.wav");
+  assert.equal(new Set(CHANNEL_SOUND_URLS).size, 3);
+  for (const url of CHANNEL_SOUND_URLS) {
+    assert.ok(existsSync(new URL(`../public${url}`, import.meta.url)), url);
+  }
+});
+
+test("custom channel prompts override the bundled defaults per slot", async () => {
+  const version = "a".repeat(64);
+  const manifest = await loadChannelSoundManifest(async () => new Response(JSON.stringify({
+    sounds: {
+      "channel-enter": { url: `/api/channel-sounds/channel-enter?v=${version}` },
+      "channel-exit": { url: "https://evil.example/exit.wav" },
+      "../channel-disconnect": { url: `/api/channel-sounds/channel-disconnect?v=${version}` },
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } }));
+  assert.equal(channelSoundUrlFor("channel-enter", manifest), `/api/channel-sounds/channel-enter?v=${version}`);
+  assert.equal(channelSoundUrlFor("channel-exit", manifest), "/sounds/ts3-zh/channel-exit.wav");
+  assert.equal(channelSoundUrlFor("channel-disconnect", manifest), "/sounds/ts3-zh/channel-disconnect.wav");
+  assert.equal(Object.keys(manifest.sounds).length, 1);
+});
+
+test("channel prompt manifest can select the bundled English defaults", async () => {
+  const manifest = await loadChannelSoundManifest(async () => new Response(JSON.stringify({
+    defaultLanguage: "en",
+    sounds: {
+      "channel-enter": { url: "/sounds/ts3-en/channel-enter.wav" },
+      "channel-exit": { url: "/sounds/ts3-en/channel-exit.wav" },
+      "channel-disconnect": { url: "https://evil.example/disconnect.wav" },
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } }));
+  assert.equal(channelSoundUrlFor("channel-enter", manifest), "/sounds/ts3-en/channel-enter.wav");
+  assert.equal(channelSoundUrlFor("channel-exit", manifest), "/sounds/ts3-en/channel-exit.wav");
+  assert.equal(channelSoundUrlFor("channel-disconnect", manifest), "/sounds/ts3-en/channel-disconnect.wav");
+  assert.equal(Object.keys(manifest.sounds).length, 2);
+});
+
+test("channel prompt manifest failures keep every default", async () => {
+  assert.deepEqual(await loadChannelSoundManifest(async () => new Response("", { status: 503 })), { defaultLanguage: "zh", sounds: {} });
+  assert.deepEqual(await loadChannelSoundManifest(async () => { throw new Error("offline"); }), { defaultLanguage: "zh", sounds: {} });
+  assert.deepEqual(await loadChannelSoundManifest(async () => new Response("{}", { status: 200 })), { defaultLanguage: "zh", sounds: {} });
+});
+
+// The notification master switch is the single door for every non-voice prompt.
+test("the notification master switch cancels channel prompts before any fetch or source", async () => {
+  const requests = [];
+  replaceGlobal("fetch", async url => { requests.push(String(url)); throw new Error("offline"); });
+  voice.setNotificationVolume(0.8);
+  assert.equal(voice.notificationSoundsEnabled.value, true, "prompts stay on unless the profile says otherwise");
+
+  voice.setNotificationSoundsEnabled(false);
+  voice.playNotification("channelEnter", "switch");
+  await nextTurn();
+  assert.deepEqual(requests, [], "a client with prompts off must not fetch a prompt buffer");
+  assert.equal(AudioContextStub.sources.length, 0, "and must not allocate a prompt source");
+
+  voice.setNotificationSoundsEnabled(true);
+  voice.playNotification("channelEnter", "switch");
+  await nextTurn();
+  assert.ok(requests.some(url => url.includes("channel-enter")), "the prompt loads again once the switch is back on");
+});
+
+test("an undecodable upload falls back to the instance's chosen language", async () => {
+  const requests = [];
+  const custom = `/api/channel-sounds/channel-enter?v=${"a".repeat(64)}`;
+  AudioContextStub.prototype.decodeAudioData = async data => {
+    if (new Uint8Array(data)[0] === 1) throw new Error("Unsupported custom codec");
+    return { duration: 1 };
+  };
+  globalThis.fetch = async url => {
+    requests.push(url);
+    if (url === "/api/channel-sounds") {
+      return new Response(JSON.stringify({ defaultLanguage: "en", sounds: { "channel-enter": { url: custom } } }));
+    }
+    return new Response(new Uint8Array([url === custom ? 1 : 2]));
+  };
+  voice.preloadChannelSounds();
+  await nextTurn();
+  voice.playNotification("channelEnter");
+  await nextTurn();
+  assert.ok(requests.includes(custom));
+  assert.ok(requests.includes("/sounds/ts3-en/channel-enter.wav"));
+  assert.ok(!requests.includes("/sounds/ts3-zh/channel-enter.wav"));
+});
+
+test("speaker mute stops a playing channel prompt", async () => {
+  globalThis.fetch = async () => new Response(new Uint8Array([1]));
+  voice.playNotification("channelEnter");
+  await nextTurn();
+  const prompt = AudioContextStub.sources.at(-1);
+  assert.ok(prompt && "startedAt" in prompt);
+  voice.toggleOutputMute();
+  assert.equal(prompt.stopped, 1);
+});
+
+test("the notification master switch keeps the volume across toggles", async () => {
+  voice.setNotificationVolume(0.35);
+  voice.setNotificationSoundsEnabled(false);
+  assert.equal(voice.notificationVolume.value, 0.35, "switching prompts off must not zero the level");
+  assert.equal(voice.notificationSoundsEnabled.value, false);
+  voice.setNotificationSoundsEnabled(true);
+  assert.equal(voice.notificationVolume.value, 0.35, "switching back on restores the same level, not a fixed default");
+});
+
+test("the notification master switch leaves voice capture and accompaniment alone", async () => {
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  voice.setNotificationSoundsEnabled(false);
+  assert.equal(peer.sender.track, processed, "the processing track keeps feeding the call");
+  assert.equal(voice.outputMuted.value, false);
+  assert.equal(voice.outputVolume.value, 1);
+  const source = microphoneStream();
+  navigator.mediaDevices.getDisplayMedia = async () => source;
+  await voice.startAccompaniment();
+  assert.equal(voice.accompanimentActive.value, true, "accompaniment is not a notification");
+  await voice.stopAccompaniment();
 });
 
 test("a recovered session replaces its directory even when the gateway omits members", async () => {
@@ -1060,6 +1254,376 @@ test("WebRTC failure reuses the retained processed capture for compatibility aud
   assert.ok(AudioContextStub.processors.length > 0);
   assert.equal(voice.state.audioNoticeCode, "WEBRTC_FAILED");
   assertCompatibilityAudio(socket);
+});
+
+// Desktop platform cases (IMPLEMENTATION_CONTRACT §7). The mobile/壳 branch
+// above keeps its assertions byte-for-byte; these cases run against the
+// explicit desktop injection and never replace the processed track on hide.
+test("desktop hidden keeps the processed track and leaves the background call inactive", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.ok(AudioContextStub.instances.length > 0, "retain the foreground processing graph");
+});
+
+test("desktop onReady starting hidden keeps the processed track", async () => {
+  createVoiceWithPlatform("desktop");
+  document.visibilityState = "hidden";
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("desktop pagehide keeps the processed track", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  window.dispatchEvent(new Event("pagehide"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("desktop visibility round-trip keeps the processed track", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("desktop hidden stops sending accompaniment by default", async () => {
+  createVoiceWithPlatform("desktop");
+  const { socket } = await connectWebRtc();
+  const source = microphoneStream();
+  navigator.mediaDevices.getDisplayMedia = async () => source;
+  await voice.startAccompaniment();
+  assert.equal(voice.accompanimentActive.value, true);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  const lastActive = socket.messages.filter(message => message.type === "setAccompanimentActive").at(-1);
+  assert.ok(lastActive, "an accompaniment advertisement is sent on hide");
+  assert.equal(lastActive.payload.active, false);
+});
+
+test("desktop accompaniment resumes for a muted microphone, even if stats are delayed", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer, socket } = await connectWebRtc();
+  const source = microphoneStream();
+  navigator.mediaDevices.getDisplayMedia = async () => source;
+  await voice.startAccompaniment();
+  voice.setMicrophoneMuted(true);
+  const active = () => socket.messages.filter(message => message.type === "setAccompanimentActive").at(-1).payload.active;
+  const mixSources = () => AudioContextStub.mediaSources.filter(node => node.stream === source && node.disconnects === 0);
+
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(active(), false);
+  assert.equal(mixSources().length, 0);
+  const pendingStats = deferred();
+  peer.getStats = () => pendingStats.promise;
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(active(), true, "the gateway must forward the accompaniment while the microphone is muted");
+  assert.equal(mixSources().length, 1);
+
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  pendingStats.resolve(statsReport(20, 2000, 20, 0.02));
+  await nextTurn();
+  assert.equal(active(), false);
+  assert.equal(mixSources().length, 0);
+});
+
+test("desktop accompaniment preference persists without changing another control", async () => {
+  let stored;
+  // Exercise the real preference transaction and simulate reopening the page.
+  const database = {
+    transaction: () => {
+      const transaction = {
+        objectStore: () => ({
+          get() {
+            const request = { result: stored };
+            queueMicrotask(() => {
+              request.onsuccess();
+              queueMicrotask(() => transaction.oncomplete());
+            });
+            return request;
+          },
+          put(value) {
+            stored = value;
+            const request = {};
+            queueMicrotask(() => request.onsuccess());
+            return request;
+          },
+        }),
+      };
+      return transaction;
+    },
+  };
+  replaceGlobal("indexedDB", {
+    open() {
+      const request = { result: database };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  });
+  window.location = { search: "" };
+  const originalComposable = useVoiceWebSocket;
+  const isolatedVite = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    appType: "custom",
+  });
+  try {
+    // Keep this test's IndexedDB connection out of the other test sessions.
+    ({ useVoiceWebSocket } = await isolatedVite.ssrLoadModule("/src/composables/useVoiceWebSocket.ts"));
+    createVoiceWithPlatform("desktop");
+    await nextTurn();
+    voice.setAccompanimentWhileHidden(true);
+    await nextTurn();
+    assert.equal(stored?.accompanimentWhileHidden, true);
+    createVoiceWithPlatform("desktop");
+    await nextTurn();
+    assert.equal(voice.accompanimentWhileHidden.value, true);
+  } finally {
+    voiceScope.stop();
+    useVoiceWebSocket = originalComposable;
+    replaceGlobal("indexedDB", savedGlobals.get("indexedDB")?.value);
+    await isolatedVite.close();
+  }
+});
+
+test("desktop keeps accompaniment when the hidden preference is enabled", async () => {
+  createVoiceWithPlatform("desktop");
+  const { socket } = await connectWebRtc();
+  const source = microphoneStream();
+  navigator.mediaDevices.getDisplayMedia = async () => source;
+  await voice.startAccompaniment();
+  voice.setAccompanimentWhileHidden(true);
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  const stopped = socket.messages.some(message => message.type === "setAccompanimentActive" && message.payload.active === false);
+  assert.equal(stopped, false);
+  assert.equal(voice.accompanimentActive.value, true);
+});
+
+function statsReport(packetsSent, bytesSent, samplesDuration, audioEnergy) {
+  return new Map([
+    ["audio", { type: "outbound-rtp", kind: "audio", packetsSent, bytesSent }],
+    ["source", { type: "media-source", kind: "audio", totalSamplesDuration: samplesDuration, totalAudioEnergy: audioEnergy }],
+  ]);
+}
+
+test("desktop context-or-track switches to the raw mic on the same foreground pass", async () => {
+  createVoiceWithPlatform("desktop");
+  const mic = microphoneStream();
+  navigator.mediaDevices.getUserMedia = async () => mic;
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  peer.getStats = async () => statsReport(123, 4567, 3, 0.0004);
+
+  // Hidden records the baseline; suspend the context before returning to foreground.
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  const context = AudioContextStub.instances.at(-1);
+  context.state = "suspended";
+
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+
+  const trace = voice.sessionTrace.snapshot();
+  const health = trace.filter(event => event.event === "call.health").at(-1);
+  assert.equal(health.data.reason, "context-or-track");
+  assert.equal(health.data.degrade, true);
+  assert.equal(voice.state.audioNoticeCode, "BACKGROUND_PROCESSING_STALLED");
+  // The notice claims "已切回系统原始输入", so the sender must already carry the raw mic
+  // on this pass instead of waiting for a later hide.
+  assert.notEqual(peer.sender.track, processed);
+  assert.equal(peer.sender.track, mic.track);
+  assert.equal(voice.backgroundCallActive.value, true);
+
+  // A still-stalled chain neither repeats the notice nor drifts off the raw mic.
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(voice.state.audioNoticeCode, "BACKGROUND_PROCESSING_STALLED");
+  assert.equal(peer.sender.track, mic.track);
+});
+
+test("desktop degraded call heals back to the processed track once the chain reports healthy", async () => {
+  createVoiceWithPlatform("desktop");
+  const mic = microphoneStream();
+  navigator.mediaDevices.getUserMedia = async () => mic;
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+  let packets = 100;
+  let samples = 10;
+  peer.getStats = async () => statsReport(packets, 4000, samples, 0.0004);
+
+  // Degrade: hidden baseline, suspended context, foreground sample.
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  const context = AudioContextStub.instances.at(-1);
+  context.state = "suspended";
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, mic.track);
+  assert.equal(voice.state.audioNoticeCode, "BACKGROUND_PROCESSING_STALLED");
+
+  // The chain recovers: the next foreground pass samples health inside the legacy
+  // branch and returns to the processed track instead of staying raw for the session.
+  context.state = "running";
+  packets = 150;
+  samples = 15;
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  packets = 200;
+  samples = 20;
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+
+  const trace = voice.sessionTrace.snapshot();
+  const health = trace.filter(event => event.event === "call.health").at(-1);
+  assert.equal(health.data.reason, "healthy");
+  assert.equal(peer.sender.track, processed, "self-heal restores the processed track");
+  assert.equal(voice.backgroundCallActive.value, false);
+  assert.equal(voice.state.audioNoticeCode, "", "the stall notice clears with the heal");
+
+  // Within the same visible cycle the restored chain is not degraded again...
+  context.state = "suspended";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed, "one visible cycle must not flap back to raw");
+  assert.equal(voice.state.audioNoticeCode, "");
+
+  // ...while a new hidden period re-arms the check, so the next stall degrades again.
+  context.state = "running";
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  context.state = "suspended";
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, mic.track);
+  assert.equal(voice.state.audioNoticeCode, "BACKGROUND_PROCESSING_STALLED");
+});
+
+test("the voice path reads the shared platform accessor, so a late mobile flag becomes shell", async () => {
+  applyPlatformSignals("desktop");
+  let profile = resolvePlatform(readPlatformSignals({ publicConfigMobile: false }));
+  assert.equal(profile, "desktop");
+  const shell = resolvePlatform(readPlatformSignals({ publicConfigMobile: true }));
+  assert.equal(shell, "shell", "publicConfig.mobile must win over a desktop UA");
+  createVoiceWithAccessor(() => profile);
+  const mic = microphoneStream();
+  navigator.mediaDevices.getUserMedia = async () => mic;
+  const { peer } = await connectWebRtc();
+  const processed = peer.sender.track;
+
+  // Browser signals alone say desktop, so hiding keeps the processed chain.
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, processed);
+
+  // The server's mobile flag lands after the call started: the voice side must read the
+  // same "shell" the settings UI does and hand the call back to the official path.
+  profile = shell;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, mic.track);
+  assert.equal(voice.backgroundCallActive.value, true);
+});
+
+test("desktop no-rtp stalls keep the processed track and do not raise the stall notice", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer } = await connectWebRtc();
+  peer.getStats = async () => statsReport(123, 4567, 3, 0.0004);
+
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+
+  const trace = voice.sessionTrace.snapshot();
+  const health = trace.filter(event => event.event === "call.health").at(-1);
+  assert.equal(health.data.reason, "no-rtp");
+  assert.equal(health.data.degrade, false);
+  assert.equal(health.data.networkSuspect, true);
+  assert.equal(voice.state.audioNoticeCode, "");
+  assert.equal(voice.backgroundCallActive.value, false);
+});
+
+test("desktop healthy self-heal keeps the processed track and writes no persisted heal state", async () => {
+  createVoiceWithPlatform("desktop");
+  const { peer } = await connectWebRtc();
+  let packets = 100;
+  let samples = 10;
+  peer.getStats = async () => statsReport(packets, 4000, samples, 0.0004);
+
+  const writes = [];
+  const stored = localStorage;
+  localStorage = {
+    getItem: key => stored.getItem(key),
+    setItem: (key, value) => { writes.push(key); stored.setItem(key, value); },
+    removeItem: key => stored.removeItem(key),
+  };
+
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  packets = 150;
+  samples = 15;
+  document.visibilityState = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+
+  const trace = voice.sessionTrace.snapshot();
+  const health = trace.filter(event => event.event === "call.health").at(-1);
+  assert.equal(health.data.reason, "healthy");
+  assert.equal(health.data.degrade, false);
+
+  // Self-heal state (legacy override, baseline, stall notice flag) is pure memory:
+  // no heal-state key may be written to localStorage during the cycle.
+  for (const key of writes) {
+    assert.ok(!/background|stall|legacy|health|heal/i.test(key), `self-heal state must not be persisted: ${key}`);
+  }
+
+  // Healthy self-heal clears the legacy override; another hide keeps the processed track.
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(voice.backgroundCallActive.value, false);
 });
 
 test("a gateway without WebRTC retains compatibility capture automatically", async () => {

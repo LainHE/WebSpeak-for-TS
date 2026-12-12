@@ -17,6 +17,7 @@ interface Capture {
   audio: MediaStreamTrack | null;
   onEnded: () => void;
   disposed: boolean;
+  mixing: boolean;
 }
 
 // Own both prepared and active captures. A generation also invalidates browser
@@ -87,7 +88,7 @@ export function createAccompaniment(options: AccompanimentOptions) {
     }
     if (!isCurrent()) { stopTracks(stream); return; }
 
-    const candidate: Capture = { stream, target, audio: null, onEnded: () => {}, disposed: false };
+    const candidate: Capture = { stream, target, audio: null, onEnded: () => {}, disposed: false, mixing: false };
     pending = candidate;
     let errorCode: AccompanimentErrorCode = "audio";
     try {
@@ -106,6 +107,7 @@ export function createAccompaniment(options: AccompanimentOptions) {
       if (!isCurrent() || candidate.disposed || track.readyState !== "live") return;
       try { if ("contentHint" in track) track.contentHint = "music"; } catch { /* optional hint */ }
       target.setAccompaniment(stream);
+      candidate.mixing = true;
       const previous = current;
       current = candidate;
       pending = null;
@@ -121,5 +123,27 @@ export function createAccompaniment(options: AccompanimentOptions) {
     }
   }
 
-  return { start, stop };
+  // Toggle accompaniment on the live Web Audio graph without touching the
+  // active flag. A false return means the call was a no-op: no capture, a
+  // disposed capture, a missing target, or a native input that rejects
+  // accompaniment. The closure never hands the capture (or its stream) out.
+  function setMixing(enabled: boolean): boolean {
+    const capture = current;
+    if (!capture || capture.disposed) return false;
+    const target = options.getTarget();
+    if (!target) return false;
+    if (capture.target === target && capture.mixing === enabled) return true;
+    try {
+      target.setAccompaniment(enabled ? capture.stream : null);
+      capture.mixing = enabled;
+    } catch (error) {
+      // Native (non-WebRTC) inputs reject an accompaniment source: surface as
+      // inactive instead of throwing. Other failures keep their original path.
+      if (error instanceof DOMException && error.name === "NotSupportedError") return false;
+      throw error;
+    }
+    return true;
+  }
+
+  return { start, stop, setMixing };
 }

@@ -32,6 +32,19 @@
             <p v-if="backgroundCallActive" class="settings-hint background-call-note">{{ t("backgroundCallProcessingHint") }}</p>
             <p v-if="backgroundCallInterrupted" class="settings-error background-call-note">{{ t("backgroundCallInterrupted") }}</p>
           </section>
+          <section v-if="platform === 'desktop'" class="settings-section">
+            <div class="settings-form-row background-call-setting">
+              <span><strong>{{ t("accompanimentWhileHidden") }}</strong><small>{{ t("accompanimentWhileHiddenHint") }}</small></span>
+              <label class="settings-toggle">
+                <input
+                  type="checkbox"
+                  :checked="accompanimentWhileHidden"
+                  :aria-label="t('accompanimentWhileHidden')"
+                  @change="onAccompanimentWhileHiddenChange"
+                />
+              </label>
+            </div>
+          </section>
           <section class="settings-section"
             ><h3
               ><Icon
@@ -218,6 +231,17 @@
                   @input="onOutputVolume"
                 /></div
             ></div
+          ><div class="settings-form-row background-call-setting">
+            <span><strong>{{ t("notificationSounds") }}</strong><small>{{ t("notificationSoundsHint") }}</small></span>
+            <label class="settings-toggle">
+              <input
+                type="checkbox"
+                :checked="notificationSoundsEnabled"
+                :aria-label="t('notificationSounds')"
+                @change="onNotificationSoundsChange"
+              />
+            </label>
+          </div
           ><div class="settings-form-row settings-range-form-row"
             ><label class="settings-label">{{ t("notificationVolume") }}</label
             ><div class="settings-form-control"
@@ -231,6 +255,7 @@
                 :value="notificationVolume * 100"
                 :style="rangeStyle(notificationVolume, 1)"
                 :aria-label="t('notificationVolume')"
+                :disabled="!notificationSoundsEnabled"
                 @input="onNotificationVolume"
               /></div
           ></div
@@ -279,6 +304,7 @@ import AudioDeviceSelect from "./AudioDeviceSelect.vue";
 import { useDialogFocus } from "../../composables/useDialogFocus.js";
 import type { useVoiceWebSocket } from "../../composables/useVoiceWebSocket.js";
 import type { useWebClientAudioControls } from "../../composables/useWebClientAudioControls.js";
+import type { PlatformProfile } from "../../services/platform-profile.js";
 
 type AudioSettingsState = Pick<ReturnType<typeof useVoiceWebSocket>,
   | "backgroundCallActive"
@@ -297,10 +323,12 @@ type AudioSettingsState = Pick<ReturnType<typeof useVoiceWebSocket>,
   | "outputVolume"
   | "voxThreshold"
   | "notificationVolume"
+  | "notificationSoundsEnabled"
   | "micLevel"
   | "microphoneTestActive"
   | "testAudioUrl"
   | "testAudioDryUrl"
+  | "accompanimentWhileHidden"
 >;
 type AudioSettingsControls = Pick<ReturnType<typeof useWebClientAudioControls>,
   | "settingsError"
@@ -309,6 +337,7 @@ type AudioSettingsControls = Pick<ReturnType<typeof useWebClientAudioControls>,
   | "onOutputVolume"
   | "onVoxThreshold"
   | "onNotificationVolume"
+  | "onNotificationSoundsChange"
   | "onInputDeviceChange"
   | "onOutputDeviceChange"
   | "toggleMicTest"
@@ -316,15 +345,16 @@ type AudioSettingsControls = Pick<ReturnType<typeof useWebClientAudioControls>,
   | "meterBarHeight"
   | "toggleMicrophone"
 >;
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   model: AudioSettingsState;
   controls: AudioSettingsControls;
   microphoneError: string;
+  platform?: PlatformProfile;
   t: (key: string, variables?: Record<string, string | number>) => string;
   localizedMessage: (message: string) => string;
   rangeStyle: (value: number, max: number) => CSSProperties;
-}>();
-const emit = defineEmits<{ close: [] }>();
+}>(), { platform: "mobile" });
+const emit = defineEmits<{ close: []; "update:accompanimentWhileHidden": [enabled: boolean] }>();
 const dialog = ref<HTMLElement | null>(null);
 const { onDialogKeydown } = useDialogFocus(dialog, () => emit("close"));
 
@@ -346,10 +376,12 @@ const {
   outputVolume,
   voxThreshold,
   notificationVolume,
+  notificationSoundsEnabled,
   micLevel,
   microphoneTestActive,
   testAudioUrl,
   testAudioDryUrl,
+  accompanimentWhileHidden,
 } = props.model;
 const {
   settingsError: audioSettingsError,
@@ -358,6 +390,7 @@ const {
   onOutputVolume,
   onVoxThreshold,
   onNotificationVolume,
+  onNotificationSoundsChange,
   onInputDeviceChange,
   onOutputDeviceChange,
   toggleMicTest,
@@ -365,6 +398,10 @@ const {
   meterBarHeight,
   toggleMicrophone,
 } = props.controls;
+
+function onAccompanimentWhileHiddenChange(event: Event): void {
+  emit("update:accompanimentWhileHidden", (event.target as HTMLInputElement).checked);
+}
 
 const inputDeviceOptions = computed(() => [
   { value: "", label: props.t("defaultMicrophone") },
@@ -417,4 +454,8 @@ const processingStatus = computed(() => {
 .background-call-setting strong, .background-call-setting small { display: block; }
 .background-call-setting small { margin-top: 6px; font-size: 12px; line-height: 1.65; color: var(--text-muted); }
 .background-call-note { font-size: 12px; line-height: 1.65; }
+.settings-toggle { display: inline-flex; align-items: center; }
+.settings-toggle input[type="checkbox"] { width: 18px; height: 18px; cursor: pointer; }
+/* Prompts off: the level stays where it was, only the slider greys out. */
+.settings-range:disabled { opacity: .45; cursor: default; }
 </style>

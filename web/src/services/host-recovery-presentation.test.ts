@@ -46,6 +46,7 @@ test("the shortcut forces the complete capsule and hides the toolbar", () => {
   const result = resolveHostRecoveryPresentation({
     ...base,
     shortcutOpen: true,
+    skinLauncherReachable: true,
     builtIn: { available: true, docked: true },
     library: { available: true, docked: true },
   });
@@ -85,5 +86,28 @@ test("a docked built-in toolbar button leaves only the library in the capsule", 
     library: { available: false, docked: false },
   });
   assert.deepEqual(result.capsuleActions, ["library"]);
+  assert.equal(result.capsuleVisible, true);
+});
+
+test("a skin-owned launcher keeps the capsule library from duplicating it", () => {
+  const result = resolveHostRecoveryPresentation({
+    ...base,
+    skinLauncherReachable: true,
+    builtIn: { available: true, docked: true },
+    library: { available: false, docked: false },
+  });
+  assert.deepEqual(result.capsuleActions, []);
+  assert.equal(result.capsuleVisible, false);
+  assert.equal(result.suppressLauncher, false, "the skin launcher is the only library entry");
+});
+
+test("a skin-owned launcher still leaves only the built-in action in the capsule", () => {
+  const result = resolveHostRecoveryPresentation({
+    ...base,
+    skinLauncherReachable: true,
+    builtIn: { available: true, docked: false },
+    library: { available: false, docked: false },
+  });
+  assert.deepEqual(result.capsuleActions, ["built-in"]);
   assert.equal(result.capsuleVisible, true);
 });
