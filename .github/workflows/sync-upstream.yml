@@ -12,6 +12,14 @@
 # 该驱动不是 git 内置的，所以每个 job 里都必须先执行
 #   git config merge.ours.driver true
 # 否则 docker-publish.yml / WebClientHeader.vue 的改动仍会被上游覆盖。
+#
+# 推送凭据：优先使用 secret SYNC_PUSH_TOKEN（fine-grained PAT，
+# 需 Contents: Read and write + Workflows: Read and write），
+# 缺失时回退到默认 GITHUB_TOKEN。
+# 原因：GITHUB_TOKEN 永远无法获得 workflows 权限，上游一旦改动
+# .github/workflows/* 下的文件，用 GITHUB_TOKEN 推送会被 GitHub 直接拒绝
+#   refusing to allow a GitHub App to create or update workflow ... without 'workflows' permission
+# 此时只能靠带 workflow scope 的凭据推送。
 
 name: Sync upstream
 
@@ -57,6 +65,9 @@ jobs:
           ref: ${{ env.TARGET_BRANCH }}
           fetch-depth: 0
           persist-credentials: true
+          # 有 SYNC_PUSH_TOKEN 时用它（带 workflow scope，可推送 workflow 文件变更）；
+          # 没配置时回退到 GITHUB_TOKEN，行为与之前一致
+          token: ${{ secrets.SYNC_PUSH_TOKEN || github.token }}
 
       - name: Configure git and verify customization guards
         run: |
@@ -148,8 +159,19 @@ jobs:
           steps.merge.outputs.state == 'merged'
           && steps.build.outcome != 'failure'
           && inputs.dry_run != true
+        env:
+          SYNC_PUSH_TOKEN: ${{ secrets.SYNC_PUSH_TOKEN }}
         run: |
           set -euo pipefail
+          # 合并结果触及 workflow 文件时，GITHUB_TOKEN 推送会被 GitHub 拒绝，
+          # 提前给出可读的错误，避免只留一行平台报错
+          if git diff --name-only "origin/${TARGET_BRANCH}..HEAD" | grep -q '^\.github/workflows/'; then
+            echo "本次合并包含 .github/workflows/ 下的文件变更"
+            if [ -z "${SYNC_PUSH_TOKEN:-}" ]; then
+              echo "::error title=缺少 SYNC_PUSH_TOKEN::上游改动了 .github/workflows/*，GITHUB_TOKEN 没有 workflows 权限，推送必然被拒。请配置带 Contents+Workflows 读写权限的 fine-grained PAT 到 secret SYNC_PUSH_TOKEN。"
+              exit 1
+            fi
+          fi
           git push origin "HEAD:${TARGET_BRANCH}"
           echo "pushed=true" >> "$GITHUB_OUTPUT"
           echo "已推送到 origin/${TARGET_BRANCH}"
