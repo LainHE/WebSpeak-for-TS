@@ -316,8 +316,13 @@ export class TSClient extends EventEmitter {
     const generation = this.connectionGeneration;
     const isCurrent = () => this.client === client && this.connected && this.connectionGeneration === generation;
     const empty: TSClientServerPresentation = { bannerUrl: null, welcomeMessage: "" };
-    const info = client.serverInfo;
+    let info = client.serverInfo;
     if (!isCurrent() || !info) return empty;
+    if (!info.hostBannerGfxUrl || !info.welcomeMessage) {
+      await client.refreshServerVariables?.();
+      if (!isCurrent()) return empty;
+      info = client.serverInfo ?? info;
+    }
     return {
       bannerUrl: normalizeTeamSpeakBannerUrl(info.hostBannerGfxUrl),
       welcomeMessage: normalizeTeamSpeakWelcomeMessage(info.welcomeMessage),
@@ -638,9 +643,12 @@ function normalizeTeamSpeakBannerUrl(value: unknown): string | null {
   const candidate = value.trim();
   if (!candidate || candidate.length > MAX_SERVER_BANNER_URL_LENGTH) return null;
   try {
-    const url = new URL(candidate);
+    // The browser resolves relative paths against the public page, not the TS host.
+    if (/[\u0000-\u001f\u007f\\]/.test(candidate) || /^[?#]/.test(candidate)) return null;
+    const absolute = /^[a-z][a-z0-9+.-]*:/i.test(candidate);
+    const url = absolute ? new URL(candidate) : new URL(candidate, "https://webspeak.invalid/");
     if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
-    return url.toString();
+    return absolute ? url.toString() : candidate;
   } catch {
     return null;
   }

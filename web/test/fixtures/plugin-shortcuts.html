@@ -9,10 +9,11 @@ localStorage.setItem("webspeak:instance-authorization:v1", JSON.stringify({ sche
 <style>html,body{margin:0}#skin-rail,#default-rail{position:relative;display:flex;height:40px}</style>
 </head>
 <body>
-<div class="ws-skin-root"><div id="skin-rail"></div><div id="default-rail"></div><div id="toolbar"></div><div id="app"></div></div>
+<div class="ws-skin-root"><div id="skin-rail"></div><div id="default-rail"></div><div id="dock" style="width:320px;height:350px"></div><div id="toolbar"></div><div id="app"></div></div>
 <pre id="result">pending</pre>
 <script type="module">
 import { createApp, computed, h, nextTick, ref, shallowRef } from "vue";
+import "/src/styles/official-ui.css";
 import PluginPanel from "/src/components/PluginPanel.vue";
 import { setSkinHostChromeParts } from "/src/services/host-chrome.ts";
 import { parseSkinChromeDocument } from "../../../src/shared/skin-chrome.ts";
@@ -50,8 +51,9 @@ try {
   const fallback = document.querySelector("#default-rail");
   const target = computed(() => resolvePluginRailTarget(skin.value, fallback));
   const connected = ref(true);
+  const stageTarget = shallowRef(null);
   const app = createApp({ render: () => h(PluginPanel, {
-    connected: connected.value, sessionToken: "a".repeat(43), gatewayUrl: location.origin, language: "en",
+    stageTarget: stageTarget.value, connected: connected.value, sessionToken: "a".repeat(43), gatewayUrl: location.origin, language: "en",
     toolbarTarget: document.querySelector("#toolbar"), railTarget: target.value, presentation: "dialog",
   }) });
   app.mount("#app");
@@ -64,6 +66,7 @@ try {
   const frame = document.querySelector(".ws-plugin-browser iframe");
   const panel = document.querySelector(".ws-plugin-window");
   expect(frame && shown(panel), "shortcut failed to launch the plugin");
+  expect(!new URL(frame.src).hash, "v2 routers must keep their URL fragment");
   shortcut().click();
   await nextTick();
   expect(!shown(panel), "shortcut failed to minimize");
@@ -83,6 +86,24 @@ try {
     expect(dragged.right >= 159 && dragged.top >= 0 && dragged.top + title.getBoundingClientRect().height <= innerHeight, "drag lost the titlebar grab area");
   } else expect(Math.abs(before.left - dragged.left) < 1, "mobile viewport allowed desktop dragging");
 
+  // Node identity alone misses a browsing context reload after DOM reparenting.
+  const initialWindow = frame.contentWindow;
+  for (const host of [document.querySelector("#dock"), null]) {
+    stageTarget.value = host;
+    await nextTick();
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    expect(document.querySelector("iframe") === frame && frame.contentWindow === initialWindow, "skin transition reloaded the plugin");
+    if (host) {
+      const box = panel.getBoundingClientRect();
+      expect(Math.abs(box.width - 320) < 1 && Math.abs(box.height - 350) < 1, "docked window did not fit its host");
+      expect(!shown(title), "docked plugin renders a redundant inner titlebar");
+      const iframeBox = frame.getBoundingClientRect();
+      expect(Math.abs(iframeBox.width - box.width) < 1 && Math.abs(iframeBox.height - box.height) < 1, "plugin iframe doesn't fill the complete stage");
+      expect(getComputedStyle(panel).borderRadius === "0px" && getComputedStyle(panel).boxShadow === "none", "docked plugin still has floating window chrome");
+    } else {
+      expect(shown(title), "floating skin lost the original draggable titlebar");
+    }
+  }
   skin.value.remove();
   skin.value = null;
   await nextTick();
@@ -98,6 +119,23 @@ try {
   await nextTick();
   await sleep(30);
   expect(!shortcut() && !document.querySelector("iframe") && cancels === 2, "disconnect did not retire the plugin session");
+  // A previous instance-level decision cannot silently authorize v3 control.
+  manifest.apiVersion = 3;
+  manifest.capabilities = ["host.audio.control", "host.chat.send"];
+  const prompts = [];
+  window.confirm = message => { prompts.push(message); return prompts.length === 2; };
+  connected.value = true;
+  await sleep(120);
+  shortcut().click();
+  await sleep(120);
+  expect(prompts[0]?.includes(manifest.id) && prompts[0].includes("microphone") && prompts[0].includes("messages"), "control consent omits sensitive actions");
+  expect(!document.querySelector("iframe") && cancels === 3, "declining control did not cancel the launch");
+  shortcut().click();
+  await sleep(120);
+  const approved = document.querySelector("iframe");
+  expect(approved && new URL(approved.src).hash.startsWith("#ws-host="), "approved v3 app missing host bridge");
+  shortcut().click();await nextTick();shortcut().click();await nextTick();
+  expect(prompts.length === 2 && document.querySelector("iframe") === approved, "restoring an approved app repeated the prompt");
   app.unmount();
   await publish({ ok: true, opens, cancels });
 } catch (error) { await publish({ error: String(error?.stack || error) }); }
