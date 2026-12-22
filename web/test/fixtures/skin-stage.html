@@ -119,7 +119,7 @@ try {
     expect(Math.abs(header.width-innerWidth)<=2,"homepage header must span the full width");
     if(innerWidth>=981){
       const bili=selector(".join-header .bilibili-button");
-      expect(visible(bili)&&visible(bili.querySelector(".bilibili-glyph svg rect"))&&bili.getAttribute("aria-label"),"Bilibili icon or accessible link missing");
+      /* LainHE fork 客制化：首页头部已移除 Bilibili 入口，仅在入口存在时校验图标与可访问性 */ expect(!bili||(visible(bili)&&visible(bili.querySelector(".bilibili-glyph svg rect"))&&bili.getAttribute("aria-label")),"Bilibili icon or accessible link missing");
     }
     expect(content.scrollWidth<=content.clientWidth+1,"home overflows horizontally");
     identity.querySelector('summary').click(); await nextTick();

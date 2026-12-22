@@ -13,6 +13,12 @@
 #   git config merge.ours.driver true
 # 否则 docker-publish.yml / WebClientHeader.vue 的改动仍会被上游覆盖。
 #
+# 测试兼容：本 fork 的客制化（如 WebClientHeader.vue 移除 Bilibili/QQ/管理台入口）
+# 与上游浏览器测试 fixture 的断言冲突，合并后在 Verify build 之前执行
+#   node scripts/patch-upstream-tests.mjs
+# 做幂等的定点改写（把「入口必须存在」放宽为「存在则校验」），
+# 改写结果作为独立提交跟随本次同步一起推送。
+#
 # 推送凭据：优先使用 secret SYNC_PUSH_TOKEN（fine-grained PAT，
 # 需 Contents: Read and write + Workflows: Read and write），
 # 缺失时回退到默认 GITHUB_TOKEN。
@@ -141,6 +147,24 @@ jobs:
             package-lock.json
             web/package-lock.json
 
+      - name: Apply fork test compatibility patches
+        id: patches
+        if: steps.merge.outputs.state == 'merged'
+        run: |
+          set -euo pipefail
+          # 客制化移除了首页头部的 Bilibili 入口，上游 fixture 却断言它必须存在，
+          # 直接合并会让 verify 必然失败。这里在合并之后做幂等的定点改写。
+          node scripts/patch-upstream-tests.mjs
+          if git diff --quiet -- web/test; then
+            echo "applied=false" >> "$GITHUB_OUTPUT"
+            echo "上游测试与客制化兼容，无需改写"
+            exit 0
+          fi
+          git add web/test
+          git commit -m 'chore(tests): reapply fork compatibility patches after upstream merge'
+          echo "applied=true" >> "$GITHUB_OUTPUT"
+          git --no-pager diff --stat HEAD~1 HEAD
+
       - name: Verify build
         id: build
         if: steps.merge.outputs.state == 'merged' && inputs.skip_build_check != true
@@ -185,6 +209,7 @@ jobs:
           CONFLICT_FILES: ${{ steps.merge.outputs.conflicts }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           PUSHED: ${{ steps.push.outputs.pushed }}
+          PATCHES_APPLIED: ${{ steps.patches.outputs.applied }}
           SKIP_BUILD: ${{ inputs.skip_build_check }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -199,6 +224,7 @@ jobs:
             echo "| 合并状态 | ${MERGE_STATE:-无新提交} |"
             echo "| 构建校验 | $( [ "${SKIP_BUILD}" = "true" ] && echo '已跳过' || echo "${BUILD_OUTCOME:-未执行}" ) |"
             echo "| 是否推送 | $( [ "${PUSHED}" = "true" ] && echo '已推送' || echo '未推送' ) |"
+            echo "| 测试兼容补丁 | $( [ "${PATCHES_APPLIED:-}" = "true" ] && echo '已改写上游断言' || echo '无需改写' ) |"
             if [ "${DRY_RUN}" = "true" ]; then
               echo "| 模式 | dry-run |"
             fi
