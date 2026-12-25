@@ -975,12 +975,36 @@ test("an unidentified private sender cannot become a later member with the same 
   assert.equal(chat.conversations.value[0].name, "Unknown old sender");
 });
 
-function channelView(t, channels) {
+function channelView(t, channels, selectedChannelId = ref("")) {
   const scope = effectScope();
   t.after(() => scope.stop());
-  return scope.run(() => useWebClientChannels({ channels, members: [], clientId: ref(1), selectedChannelId: ref(""),
+  return scope.run(() => useWebClientChannels({ channels, members: [], clientId: ref(1), selectedChannelId,
     channelName: ref(""), memberQuery: ref(""), whisperTargetIds: new Set(), t: key => key }));
 }
+
+test("current channel and member cards follow confirmed membership, including external moves", async t => {
+  const socket = await connect();
+  const self = { id: 1, uid: "self", nickname: "Self" };
+  const peer = { id: 2, uid: "peer", nickname: "Peer" };
+  socket.receive({ type: "connected", tsClientId: 1, members: [self, peer] });
+  const directory = (selfChannelId) => ({ type: "channelList", channels: [
+    { id: "1", parentID: "0", name: "Lobby", members: selfChannelId === "1" ? [self] : [] },
+    { id: "2", parentID: "0", name: "Room", members: selfChannelId === "2" ? [self, peer] : [peer] },
+  ] });
+  socket.receive(directory("1"));
+  const selection = ref("1");
+  const view = channelView(t, voice.channels, selection);
+  selection.value = "2";
+  assert.equal(view.currentChannel.value.id, "1");
+  assert.deepEqual(view.currentMembers.value.map(member => member.id), [1]);
+  socket.receive({ type: "channelSwitched", channelId: "2" });
+  assert.equal(view.currentChannelName.value, "Lobby", "the stage waits for confirmed directory membership");
+  socket.receive(directory("2"));
+  assert.equal(view.currentChannelName.value, "Room");
+  assert.deepEqual(view.currentMembers.value.map(member => member.id), [1, 2]);
+  socket.receive(directory("1"));
+  assert.equal(view.currentChannel.value.id, "1", "an external move overrides the earlier selection");
+});
 
 test("cyclic, orphaned and duplicate channel entries produce a finite unique tree", t => {
   const view = channelView(t, [
@@ -3523,6 +3547,144 @@ test("v3 negotiation sends audioCaps and plays one batched tunnel message", asyn
   assert.equal(AudioDecoderStub.instances.length, decodersBefore + 1, "one batch creates one decoder for the remote speaker");
 });
 
+test("v4 compat audio socket opens from a ticket, ignores terminal 4009 and closes when WebRTC becomes ready", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive",
+    audioDownlinkVersions: [2, 3, 4], audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300, webrtcAvailable: true,
+  });
+  await nextTurn();
+  const caps = socket.messages.find(message => message?.type === "audioCaps");
+  assert.equal(caps?.payload?.downlinkVersion, 4);
+  socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+  assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 1);
+  socket.receive({ type: "compatDownlinkTicket", ticket: "compat-1", expiresAt: Date.now() + 30_000 });
+  const first = TestSocket.instances.at(-1);
+  assert.equal(first.url, "wss://gateway.example/ws/compat-audio?ticket=compat-1");
+  first.onopen?.();
+  const timersBeforeTerminal = browserTimers.size;
+  first.close(4009, "WEBRTC_ACTIVE");
+  assert.equal(first.readyState, TestSocket.CLOSED);
+  assert.ok(browserTimers.size <= timersBeforeTerminal, "terminal 4009 clears heartbeats without scheduling a reconnect");
+
+  assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 1);
+  socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+  socket.receive({ type: "compatDownlinkTicket", ticket: "compat-2", expiresAt: Date.now() + 30_000 });
+  const second = TestSocket.instances.at(-1);
+  assert.equal(second.url, "wss://gateway.example/ws/compat-audio?ticket=compat-2");
+  second.onopen?.();
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "compat-ready-answer" } } });
+  await nextTurn();
+  assert.equal(second.readyState, TestSocket.CLOSED, "WebRTC ready closes the compatibility socket to prevent dual audio");
+  assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 2, "closing on WebRTC ready must not schedule another ticket request");
+});
+
+test("v4 compat audio heartbeat only rebuilds after two consecutive missed pong cycles", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive",
+    audioDownlinkVersions: [2, 3, 4], audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300, webrtcAvailable: true,
+  });
+  await nextTurn();
+  socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+  socket.receive({ type: "compatDownlinkTicket", ticket: "compat-heartbeat", expiresAt: Date.now() + 30_000 });
+  const compat = TestSocket.instances.at(-1);
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const timers = new Map();
+  let nextTimerId = 1;
+  window.setTimeout = (callback, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { callback, ms });
+    return id;
+  };
+  window.clearTimeout = id => { timers.delete(id); };
+  const runTimer = expectedMs => {
+    const entry = [...timers.entries()].find(([, timer]) => timer.ms === expectedMs);
+    assert.ok(entry, `expected a ${expectedMs} ms timer, got [${[...timers.values()].map(timer => timer.ms).join(", ")}]`);
+    timers.delete(entry[0]);
+    entry[1].callback();
+  };
+  let heartbeatCloseCode = 0;
+  const closeCompat = compat.close.bind(compat);
+  compat.close = (code = 1000, reason = "") => {
+    if (reason === "compat heartbeat timeout") heartbeatCloseCode = code;
+    closeCompat(code, reason);
+  };
+  try {
+    compat.onopen?.();
+    runTimer(25_000);
+    assert.deepEqual(compat.messages, [{ type: "ping" }]);
+    runTimer(10_000);
+    assert.equal(compat.readyState, TestSocket.OPEN, "one missed pong cycle keeps the connection");
+
+    runTimer(25_000);
+    compat.onmessage?.({ data: JSON.stringify({ type: "pong" }) });
+    assert.equal([...timers.values()].some(timer => timer.ms === 10_000), false, "pong clears the pending timeout");
+    runTimer(25_000);
+    runTimer(10_000);
+    assert.equal(compat.readyState, TestSocket.OPEN, "pong reset the consecutive missed-cycle count");
+
+    runTimer(25_000);
+    runTimer(10_000);
+    assert.equal(compat.readyState, TestSocket.CLOSED, "the second consecutive missed cycle rebuilds the socket");
+    assert.equal(heartbeatCloseCode, 4000);
+    assert.equal(compat.messages.filter(message => message.type === "ping").length, 4);
+    voice.disconnect();
+  } finally {
+    voice.disconnect();
+    window.setTimeout = realSetTimeout;
+    window.clearTimeout = realClearTimeout;
+  }
+});
+
+test("v4 compat audio reconnect uses jittered exponential backoff capped at ten seconds", async t => {
+  t.mock.method(Math, "random", () => 1);
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive",
+    audioDownlinkVersions: [2, 3, 4], audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300,
+  });
+  await nextTurn();
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const timers = new Map();
+  let nextTimerId = 1;
+  window.setTimeout = (callback, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { callback, ms });
+    return id;
+  };
+  window.clearTimeout = id => { timers.delete(id); };
+  const runTimer = expectedMs => {
+    const entry = [...timers.entries()].find(([, timer]) => timer.ms === expectedMs);
+    assert.ok(entry, `expected a ${expectedMs} ms timer, got [${[...timers.values()].map(timer => timer.ms).join(", ")}]`);
+    timers.delete(entry[0]);
+    entry[1].callback();
+  };
+  try {
+    socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+    socket.receive({ type: "compatDownlinkTicket", ticket: "compat-backoff-0", expiresAt: Date.now() + 30_000 });
+    const first = TestSocket.instances.at(-1);
+    assert.equal([...timers.values()].some(timer => timer.ms === 2_000), false, "answered tickets release their timeout");
+    first.close(1006, "network lost");
+    for (const [attempt, expectedMs] of [1200, 2400, 4800, 9600, 10000].entries()) {
+      runTimer(expectedMs);
+      await nextTurn();
+      socket.receive({ type: "compatDownlinkTicket", ticket: `compat-backoff-${attempt + 1}`, expiresAt: Date.now() + 30_000 });
+      const next = TestSocket.instances.at(-1);
+      assert.notEqual(next, first);
+      assert.equal([...timers.values()].some(timer => timer.ms === 2_000), false, "answered tickets release their timeout");
+      next.close(1006, "network lost");
+    }
+    voice.disconnect();
+  } finally {
+    voice.disconnect();
+    window.setTimeout = realSetTimeout;
+    window.clearTimeout = realClearTimeout;
+  }
+});
+
 test("a 40 ms audioConfig changes the compatibility capture frame size", async () => {
   const socket = await connect();
   socket.receive({ type: "connected", tsClientId: 1, voiceProfile: "adaptive" });
@@ -4245,4 +4407,459 @@ test("connecting restores browser-local chat history before it is displayed", as
   assert.deepEqual(chat.visibleMessages.value.map(message => message.id), ["saved-server"]);
   chat.openPrivateChat(7);
   assert.deepEqual(chat.visibleMessages.value.map(message => message.id), ["saved-private"]);
+});
+
+function installPermissionStatus(initial) {
+  const status = new EventTarget();
+  status.state = initial;
+  replaceGlobal("navigator", {
+    mediaDevices: {
+      getDisplayMedia: async () => displayStream(),
+      getUserMedia: async () => microphoneStream(),
+      enumerateDevices: async () => [],
+    },
+    permissions: { query: async () => status },
+    ...PLATFORM_SIGNALS.mobile,
+  });
+  voiceScope.stop();
+  voiceScope = effectScope();
+  voice = voiceScope.run(() => useVoiceWebSocket());
+  applyPlatformSignals("mobile");
+  return status;
+}
+
+async function settle(turns = 5) {
+  for (let index = 0; index < turns; index++) await nextTurn();
+}
+
+test("a dismissed microphone prompt is classified and leaves the room recoverable", async () => {
+  navigator.mediaDevices.getUserMedia = async () => {
+    throw new DOMException("Permission dismissed", "NotAllowedError");
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await settle();
+
+  assert.equal(voice.state.microphoneErrorCode, "MIC_NOTALLOWEDERROR");
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  assert.equal(voice.microphonePermissionState.value, "unsupported");
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(voice.microphoneReady.value, false);
+  assert.equal(voice.audioPermission.value, "denied");
+  assert.equal(TestPeer.instances.length, 0);
+});
+
+test("retryMicrophonePermission probes synchronously, restores compatibility capture and sends PCM", async () => {
+  const calls = [];
+  const acquired = [];
+  let granted = false;
+  navigator.mediaDevices.getUserMedia = async constraints => {
+    calls.push(constraints);
+    if (!granted) throw new DOMException("Permission dismissed", "NotAllowedError");
+    const stream = microphoneStream();
+    acquired.push({ constraints, stream });
+    return stream;
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  assert.equal(calls.length, 1);
+
+  granted = true;
+  const retry = voice.retryMicrophonePermission();
+  assert.equal(voice.microphonePermissionRetryPending.value, true);
+  assert.equal(calls.length, 2, "the probe must be issued before the first await");
+  assert.equal(calls[1].audio, true);
+  assert.equal(await retry, true);
+
+  assert.equal(acquired.length, 2);
+  assert.equal(acquired[0].constraints.audio, true);
+  assert.equal(acquired[0].stream.track.readyState, "ended", "probe tracks are released immediately");
+  assert.equal(typeof acquired[1].constraints.audio, "object");
+  assert.equal(acquired[1].stream.track.readyState, "live");
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphonePermissionRetryPending.value, false);
+  assert.equal(voice.audioPermission.value, "granted");
+  assert.equal(voice.state.microphoneError, "");
+  assert.equal(voice.microphoneGuidanceTarget.value, "chromium");
+
+  const capture = AudioContextStub.processors.at(-1);
+  const before = socket.messages.filter(message => message instanceof ArrayBuffer).length;
+  capture.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(0.25) } });
+  assert.equal(socket.messages.filter(message => message instanceof ArrayBuffer).length, before + 1);
+});
+
+test("a still-denied retry returns false and concurrent clicks share one probe", async t => {
+  const unhandled = [];
+  const onUnhandled = reason => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  installPermissionStatus("denied");
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = async () => {
+    calls++;
+    throw new DOMException("Permission denied", "NotAllowedError");
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(calls, 1);
+  assert.equal(voice.microphonePermissionFailure.value, "blocked");
+
+  const first = voice.retryMicrophonePermission();
+  const second = voice.retryMicrophonePermission();
+  assert.equal(first, second);
+  assert.equal(voice.microphonePermissionRetryPending.value, true);
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results, [false, false]);
+  assert.equal(calls, 2, "one probe for both clicks");
+  assert.equal(voice.microphonePermissionFailure.value, "blocked");
+  assert.equal(voice.microphonePermissionRetryPending.value, false);
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(voice.microphoneReady.value, false);
+  await settle();
+  assert.equal(unhandled.length, 0, "a failed retry never leaks an unhandled rejection");
+});
+
+test("a WebRTC session whose initial permission failed rebuilds its peer on retry", async () => {
+  let granted = false;
+  navigator.mediaDevices.getUserMedia = async () => {
+    if (!granted) throw new DOMException("Permission dismissed", "NotAllowedError");
+    return microphoneStream();
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  assert.equal(TestPeer.instances.length, 0);
+  assert.equal(socket.messages.some(message => message.type === "webrtcOffer"), false);
+
+  granted = true;
+  assert.equal(await voice.retryMicrophonePermission(), true);
+  assert.equal(TestPeer.instances.length, 1);
+  assert.ok(socket.messages.some(message => message.type === "webrtcOffer"));
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "connected-answer" } } });
+  await settle();
+  const peer = TestPeer.instances.at(-1);
+  assert.equal(peer.connectionState, "connected");
+  assert.equal(peer.sender.track.readyState, "live");
+});
+
+test("a permission change to granted recovers the microphone without another click", async () => {
+  const status = installPermissionStatus("denied");
+  let granted = false;
+  navigator.mediaDevices.getUserMedia = async () => {
+    if (!granted) throw new DOMException("Permission denied", "NotAllowedError");
+    return microphoneStream();
+  };
+  await settle();
+  assert.equal(voice.microphonePermissionState.value, "denied");
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "blocked");
+  assert.equal(voice.microphoneReady.value, false);
+
+  granted = true;
+  status.state = "granted";
+  status.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(voice.microphonePermissionState.value, "granted");
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+  assert.equal(voice.audioPermission.value, "granted");
+  const capture = AudioContextStub.processors.at(-1);
+  const before = socket.messages.filter(message => message instanceof ArrayBuffer).length;
+  capture.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(0.25) } });
+  assert.equal(socket.messages.filter(message => message instanceof ArrayBuffer).length, before + 1);
+});
+
+test("a permissions-policy failure is not auto-recovered when the permission state changes", async () => {
+  document.permissionsPolicy = { allowsFeature: feature => feature !== "microphone" };
+  const status = installPermissionStatus("denied");
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = async () => {
+    calls++;
+    throw new DOMException("Microphone blocked by permissions policy", "NotAllowedError");
+  };
+  await settle();
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "policy");
+  const observedCalls = calls;
+
+  status.state = "granted";
+  status.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(voice.microphonePermissionState.value, "granted");
+  assert.equal(voice.microphonePermissionFailure.value, "policy");
+  assert.equal(voice.microphoneReady.value, false);
+  assert.equal(calls, observedCalls, "policy blocks never trigger an automatic acquisition");
+});
+
+test("an in-flight retry cannot mutate the state after switching sessions", async () => {
+  const probe = deferred();
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = () => {
+    calls++;
+    if (calls === 1) return Promise.reject(new DOMException("Permission dismissed", "NotAllowedError"));
+    if (calls === 2) return probe.promise;
+    return Promise.resolve(microphoneStream());
+  };
+  const firstSocket = await connect();
+  firstSocket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  const pendingRetry = voice.retryMicrophonePermission();
+  assert.equal(calls, 2);
+  voice.disconnect();
+  const secondSocket = await connect();
+  secondSocket.receive({ type: "connected", tsClientId: 2 });
+  await settle();
+  assert.equal(voice.microphoneReady.value, true);
+
+  probe.resolve(microphoneStream());
+  assert.equal(await pendingRetry, false);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphoneUnavailable.value, false);
+  assert.equal(voice.microphonePermissionRetryPending.value, false);
+  assert.equal(TestPeer.instances.length, 0);
+});
+
+test("a dismissed connect-click probe suppresses the automatic prompt until retry", async () => {
+  let calls = 0;
+  let granted = false;
+  navigator.mediaDevices.getUserMedia = async () => {
+    calls++;
+    if (!granted) throw new DOMException("Permission dismissed", "NotAllowedError");
+    return microphoneStream();
+  };
+  voice.primeMicrophonePermission();
+  assert.equal(calls, 1, "the prime probe runs synchronously inside the click gesture");
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  assert.equal(voice.state.microphoneError, "", "no room-level error before joining");
+
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await settle();
+  assert.equal(calls, 1, "the automatic request is suppressed after a dismissed probe");
+  assert.equal(TestPeer.instances.length, 0);
+  assert.equal(voice.state.microphoneErrorCode, "MIC_NOTALLOWEDERROR");
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+
+  granted = true;
+  assert.equal(await voice.retryMicrophonePermission(), true);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+  assert.equal(TestPeer.instances.length, 1);
+  assert.ok(socket.messages.some(message => message.type === "webrtcOffer"));
+});
+
+test("a pending connect-click probe settles before the session microphone request", async () => {
+  const probe = deferred();
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = () => {
+    calls++;
+    return probe.promise;
+  };
+  voice.primeMicrophonePermission();
+  assert.equal(calls, 1);
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(calls, 1, "the session waits for the open probe instead of opening a second prompt");
+
+  probe.reject(new DOMException("Permission dismissed", "NotAllowedError"));
+  await settle();
+  assert.equal(calls, 1, "the dismissed probe suppresses the automatic request");
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(voice.state.microphoneErrorCode, "MIC_NOTALLOWEDERROR");
+});
+
+test("a dismissed connect-click probe auto-recovers when site permission becomes granted", async () => {
+  const status = installPermissionStatus("prompt");
+  let granted = false;
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = async () => {
+    calls++;
+    if (!granted) throw new DOMException("Permission dismissed", "NotAllowedError");
+    return microphoneStream();
+  };
+  voice.primeMicrophonePermission();
+  assert.equal(calls, 1);
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, "dismissed");
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(calls, 1, "the dismissed probe still suppresses the automatic request");
+  assert.equal(voice.microphoneUnavailable.value, true);
+
+  granted = true;
+  status.state = "granted";
+  status.dispatchEvent(new Event("change"));
+  await settle();
+  assert.equal(calls, 2, "auto recovery reuses the granted permission without another probe");
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+  assert.equal(voice.audioPermission.value, "granted");
+  const capture = AudioContextStub.processors.at(-1);
+  const before = socket.messages.filter(message => message instanceof ArrayBuffer).length;
+  capture.onaudioprocess({ inputBuffer: { getChannelData: () => new Float32Array(960).fill(0.25) } });
+  assert.equal(socket.messages.filter(message => message instanceof ArrayBuffer).length, before + 1);
+});
+
+test("retryMicrophonePermission shares an in-flight microphone start under the pending guard", async () => {
+  const started = deferred();
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = () => {
+    calls++;
+    return started.promise;
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await nextTurn();
+  assert.equal(calls, 1);
+  const first = voice.retryMicrophonePermission();
+  const second = voice.retryMicrophonePermission();
+  assert.equal(first, second);
+  assert.equal(voice.microphonePermissionRetryPending.value, true);
+  assert.equal(calls, 1, "no second request while the initial acquisition is pending");
+  started.resolve(microphoneStream());
+  assert.equal(await first, true);
+  assert.equal(voice.microphonePermissionRetryPending.value, false);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneUnavailable.value, false);
+});
+
+test("retryMicrophonePermission preserves the user's mute preference", async () => {
+  let granted = false;
+  navigator.mediaDevices.getUserMedia = async () => {
+    if (!granted) throw new DOMException("Permission dismissed", "NotAllowedError");
+    return microphoneStream();
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  voice.setMicrophoneMuted(true);
+  assert.equal(voice.microphoneMuted.value, true);
+  granted = true;
+  assert.equal(await voice.retryMicrophonePermission(), true);
+  assert.equal(voice.microphoneReady.value, true);
+  assert.equal(voice.microphoneMuted.value, true, "a permission retry never unmutes the user");
+});
+
+test("a missing microphone is classified as a device error, not a permission failure", async () => {
+  navigator.mediaDevices.getUserMedia = async () => {
+    throw new DOMException("Requested device not found", "NotFoundError");
+  };
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphoneReady.value, false);
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(voice.state.microphoneErrorCode, "MIC_NOTFOUNDERROR");
+});
+
+test("microphone loss preserves the audio context used by remote speakers", async () => {
+  const stream = microphoneStream();
+  navigator.mediaDevices.getUserMedia = async () => stream;
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, voiceProfile: "adaptive" });
+  await settle();
+  const context = AudioContextStub.instances.at(-1);
+  assert.equal(voice.microphoneReady.value, true);
+  stream.track.readyState = "ended";
+  stream.track.dispatchEvent(new Event("ended"));
+  await settle();
+  assert.equal(voice.microphoneUnavailable.value, true);
+  assert.equal(context.state, "running");
+  voice.disconnect();
+  assert.equal(context.state, "closed");
+});
+
+test("a late connect probe from a departed room cannot block the next microphone", async () => {
+  const probe = deferred();
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = async () => ++calls === 1 ? probe.promise : microphoneStream();
+  voice.primeMicrophonePermission();
+  await connect();
+  voice.disconnect();
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 2 });
+  await settle();
+  probe.reject(new DOMException("Permission dismissed", "NotAllowedError"));
+  await settle();
+  assert.equal(voice.microphonePermissionFailure.value, null);
+  assert.equal(voice.microphoneReady.value, true);
+});
+
+test("site permission granted during connection cancels the dismissed prompt guard", async () => {
+  const status = installPermissionStatus("prompt");
+  let calls = 0;
+  navigator.mediaDevices.getUserMedia = async () => {
+    if (++calls === 1) throw new DOMException("Permission dismissed", "NotAllowedError");
+    return microphoneStream();
+  };
+  voice.primeMicrophonePermission();
+  await settle();
+  const socket = await connect();
+  status.state = "granted";
+  status.dispatchEvent(new Event("change"));
+  socket.receive({ type: "connected", tsClientId: 1 });
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(voice.microphoneReady.value, true);
+});
+
+test("WebRTC taking over rejects a late dedicated audio ticket and config", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive", webrtcAvailable: true,
+    audioDownlinkVersions: [2, 3, 4], audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300,
+  });
+  await nextTurn();
+  const config = { type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 };
+  socket.receive(config);
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "compat-ready-answer" } } });
+  await nextTurn();
+  const count = TestSocket.instances.length;
+  socket.receive({ type: "compatDownlinkTicket", ticket: "late", expiresAt: Date.now() + 30_000 });
+  assert.equal(TestSocket.instances.length, count, "late ticket must not reopen the compatibility socket");
+  socket.receive(config);
+  assert.equal(socket.messages.filter(m => m.type === "compatDownlinkTicket").length, 1);
+});
+
+test("a v4 ticket response cancels the timeout, rejects duplicates and respects a v3 downgrade", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive",
+    audioDownlinkVersions: [2, 3, 4], audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300,
+  });
+  await nextTurn();
+  const count = browserTimers.size;
+  const config = { type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 };
+  socket.receive(config);
+  socket.receive({ type: "compatDownlinkTicket", ticket: "valid", expiresAt: Date.now() + 30_000 });
+  const compat = TestSocket.instances.at(-1);
+  assert.notEqual(compat, socket);
+  assert.equal(browserTimers.size, count, "ticket timeout must stop when the response arrives");
+  socket.receive({ type: "compatDownlinkTicket", ticket: "duplicate", expiresAt: Date.now() + 30_000 });
+  assert.equal(TestSocket.instances.at(-1), compat);
+  socket.receive({ ...config, downlinkVersion: 3 });
+  assert.equal(compat.readyState, TestSocket.CLOSED);
+  assert.equal(browserTimers.size, count);
 });

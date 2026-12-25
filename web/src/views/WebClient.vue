@@ -339,14 +339,21 @@
       >
         <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.server-rail.before"></div>
         <img v-if="builtinWorkspace" class="rail-brand" src="/webspeak-icon.jpg" alt="WebSpeak" />
-        <span v-if="builtinWorkspace && quickServersForDisplay.length" class="rail-server-heading" data-ws-part="voice.favorite-servers.rail.heading" :title="t('railServers')">{{ t('railServers') }}</span>
-        <div class="favorite-server-rail-list" data-ws-part="voice.favorite-servers.rail.list">
+        <span v-if="builtinWorkspace" class="rail-server-heading" data-ws-part="voice.favorite-servers.rail.heading" :title="t('railServers')">{{ t('railServers') }}</span>
+        <div
+          ref="serverRailListRef"
+          class="favorite-server-rail-list"
+          data-ws-part="voice.favorite-servers.rail.list"
+          @pointerdown="serverRailSort.onPointerDown"
+        >
           <div
-            v-for="server in quickServersForDisplay"
+            v-for="server in railServersForDisplay"
             :key="server.id"
-            class="favorite-server-rail-item"
+            :class="['favorite-server-rail-item', { dragging: serverRailSort.draggingId.value === server.id }]"
             data-ws-part="voice.favorite-servers.rail.item"
             :data-ws-state="server.isFavorite ? 'favorite' : 'recent'"
+            :data-rail-drag-id="server.id"
+            @contextmenu.prevent="openServerRailMenu($event, server)"
           >
             <button
               type="button"
@@ -368,11 +375,12 @@
               type="button"
               :class="['favorite-server-toggle', { active: server.isFavorite }]"
               data-ws-part="voice.favorite-servers.favorite-toggle"
+              data-rail-no-drag
               :data-ws-state="server.isFavorite ? 'saved' : 'unsaved'"
-              :aria-label="server.isFavorite ? t('removeFavoriteForServer', { server: server.label }) : t('saveFavoriteForServer', { server: server.label })"
-              :title="server.isFavorite ? t('removeFavorite') : t('saveFavorite')"
+              :aria-label="server.isFavorite ? t('railRemoveServerFor', { server: server.label }) : t('saveFavoriteForServer', { server: server.label })"
+              :title="server.isFavorite ? t('railRemoveFromRail') : t('saveFavorite')"
               :aria-pressed="server.isFavorite"
-              @click.stop="toggleQuickFavorite(server)"
+              @click.stop="server.isFavorite ? unpinRailServer(server.id) : toggleQuickFavorite(server)"
             >
               <Icon name="star" :size="11" />
             </button>
@@ -387,6 +395,14 @@
           :title="t('addFavoriteServer')"
           @click.stop="openFavoriteServerDialog"
         ><Icon name="plus" :size="20" /></button>
+        <button
+          type="button"
+          class="favorite-server-manage"
+          data-ws-part="voice.favorite-servers.manage"
+          :aria-label="t('railManageTitle')"
+          :title="t('railManageTitle')"
+          @click.stop="railManageOpen = true"
+        ><Icon name="sliders" :size="18" /></button>
         <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.server-rail.after"></div>
       </aside>
 
@@ -396,7 +412,7 @@
         :aria-label="t('quickServers')"
       >
         <div
-          v-for="server in quickServersForDisplay"
+          v-for="server in railServersForDisplay"
           :key="server.id"
           class="favorite-server-strip-item"
           data-ws-part="voice.favorite-servers.strip.item"
@@ -419,10 +435,10 @@
             :class="['favorite-server-strip-toggle', { active: server.isFavorite }]"
             data-ws-part="voice.favorite-servers.strip.favorite-toggle"
             :data-ws-state="server.isFavorite ? 'saved' : 'unsaved'"
-            :aria-label="server.isFavorite ? t('removeFavoriteForServer', { server: server.label }) : t('saveFavoriteForServer', { server: server.label })"
-            :title="server.isFavorite ? t('removeFavorite') : t('saveFavorite')"
+            :aria-label="server.isFavorite ? t('railRemoveServerFor', { server: server.label }) : t('saveFavoriteForServer', { server: server.label })"
+            :title="server.isFavorite ? t('railRemoveFromRail') : t('saveFavorite')"
             :aria-pressed="server.isFavorite"
-            @click.stop="toggleQuickFavorite(server)"
+            @click.stop="server.isFavorite ? unpinRailServer(server.id) : toggleQuickFavorite(server)"
           ><Icon name="star" :size="11" /></button
         ></div>
         <button
@@ -433,6 +449,14 @@
           :title="t('addFavoriteServer')"
           @click="openFavoriteServerDialog"
         ><Icon name="plus" :size="18" /></button>
+        <button
+          type="button"
+          class="favorite-server-strip-manage"
+          data-ws-part="voice.favorite-servers.strip.manage"
+          :aria-label="t('railManageTitle')"
+          :title="t('railManageTitle')"
+          @click="railManageOpen = true"
+        ><Icon name="sliders" :size="16" /></button>
       </nav>
 
       <div
@@ -525,6 +549,16 @@
               :aria-pressed="isFavorite"
               @click="toggleFavorite"
             ><Icon name="star" :size="18" /></button>
+            <a
+              v-if="!mobileMode && !isMobileViewport"
+              class="header-action voice-admin-console"
+              data-ws-part="voice.admin-console"
+              href="/admin"
+              target="_blank"
+              rel="noopener noreferrer"
+              :title="t('adminConsoleNewTab')"
+              :aria-label="t('adminConsoleNewTab')"
+            ><Icon name="settings" :size="18" /></a>
             <button
               v-if="isMobileViewport"
               class="header-action"
@@ -633,24 +667,38 @@
             ></div
           ></div
         >
-        <div
-          v-for="poke in visiblePokes"
-          :key="poke.id"
-          class="poke-banner"
-          data-ws-part="voice.poke"
-          role="status"
-          ><Icon
-            name="bell"
-            :size="17" /><span
-            ><strong>{{ poke.invokerName }}</strong> {{ t("pokedYou")
-            }}<small v-if="poke.message">：{{ poke.message }}</small></span
-          ><button
-            type="button"
-            @click="dismissPoke(poke.id)"
+        <div class="workspace-notifications">
+          <MicrophonePermissionNotice
+            v-if="microphoneUnavailable && !microphoneNoticeDismissed"
+            :failure="microphonePermissionFailure"
+            :target="microphoneGuidanceTarget"
+            :retrying="microphonePermissionRetryPending"
+            :error-message="voiceState.microphoneError ? localizedMessage(voiceState.microphoneError) : ''"
+            :t="t"
+            floating
+            dismissible
+            @retry="handleMicrophoneRetry"
+            @dismiss="microphoneNoticeDismissed = true"
+          />
+          <div
+            v-for="poke in visiblePokes"
+            :key="poke.id"
+            class="poke-banner"
+            data-ws-part="voice.poke"
+            role="status"
             ><Icon
-              name="close"
-              :size="15" /></button
-        ></div>
+              name="bell"
+              :size="17" /><span
+              ><strong>{{ poke.invokerName }}</strong> {{ t("pokedYou")
+              }}<small v-if="poke.message">：{{ poke.message }}</small></span
+            ><button
+              type="button"
+              @click="dismissPoke(poke.id)"
+              ><Icon
+                name="close"
+                :size="15" /></button
+          ></div>
+        </div>
 
         <div
           class="workspace-scroll"
@@ -771,13 +819,13 @@
                 <button
                   type="button"
                   class="mobile-voice-toggle"
-                  :class="{ muted: microphoneMuted }"
-                  :aria-label="t('microphone')"
-                  :title="microphoneMuted ? t('microphoneMuted') : t('microphoneActive')"
-                  :aria-pressed="!microphoneMuted"
+                  :class="{ muted: microphoneMuted || microphoneUnavailable }"
+                  :aria-label="microphoneUnavailable ? t('microphonePermissionRetryHint') : t('microphone')"
+                  :title="microphoneUnavailable ? t('microphonePermissionRetryHint') : microphoneMuted ? t('microphoneMuted') : t('microphoneActive')"
+                  :aria-pressed="microphoneUnavailable ? undefined : !microphoneMuted"
                   @click="toggleMicrophone"
                   ><Icon
-                    :name="microphoneMuted ? 'mic-off' : 'mic'"
+                    :name="microphoneMuted || microphoneUnavailable ? 'mic-off' : 'mic'"
                     :size="18"
                   /><span>{{ t("microphone") }}</span></button
                 >
@@ -799,7 +847,7 @@
                   <div v-if="selfMember" class="stage-self">
                     <span :style="{ ...avatarStyle(selfMember.nickname, true, selfMember.avatar), color: 'var(--ws-color-accent)' }"><MemberAvatarContent :avatar="selfMember.avatar" :initial="avatarInitial(selfMember.nickname)" /></span>
                     <div><strong>{{ selfMember.nickname }}</strong>
-                      <small>{{ microphoneMuted ? t("microphoneMuted") : isSpeaking(selfMember) ? t("speaking") : t("microphoneActive") }}</small>
+                      <small>{{ microphoneUnavailable ? t("microphoneUnavailable") : microphoneMuted ? t("microphoneMuted") : isSpeaking(selfMember) ? t("speaking") : t("microphoneActive") }}</small>
                     </div>
                   </div>
                   <button class="stage-leave" type="button" :title="t('exitVoice')" :aria-label="t('exitVoice')" @click="leaveVoiceWorkspace">
@@ -856,7 +904,7 @@
       >
         <div v-if="builtinWorkspace && wideWorkspace" v-show="sidebarDockActive" ref="sidebarDockTarget" class="stage-sidebar-dock-host"></div>
         <div v-if="isMobileViewport && mobileSection === 'channels'" class="mobile-member-controls" role="toolbar" :aria-label="t('desktopAudioControls')">
-          <button type="button" class="mobile-voice-toggle" :class="{ muted: microphoneMuted }" :aria-label="t('microphone')" :title="microphoneMuted ? t('microphoneMuted') : t('microphoneActive')" :aria-pressed="!microphoneMuted" @click="toggleMicrophone"><Icon :name="microphoneMuted ? 'mic-off' : 'mic'" :size="20" /><span>{{ t('microphone') }}</span></button>
+          <button type="button" class="mobile-voice-toggle" :class="{ muted: microphoneMuted || microphoneUnavailable }" :aria-label="microphoneUnavailable ? t('microphonePermissionRetryHint') : t('microphone')" :title="microphoneUnavailable ? t('microphonePermissionRetryHint') : microphoneMuted ? t('microphoneMuted') : t('microphoneActive')" :aria-pressed="microphoneUnavailable ? undefined : !microphoneMuted" @click="toggleMicrophone"><Icon :name="microphoneMuted || microphoneUnavailable ? 'mic-off' : 'mic'" :size="20" /><span>{{ t('microphone') }}</span></button>
           <button type="button" class="mobile-voice-toggle" :class="{ muted: outputMuted }" :aria-label="t('speaker')" :title="outputMuted ? t('outputMuted') : t('speaker')" :aria-pressed="!outputMuted" @click="toggleOutputMute"><Icon :name="outputMuted ? 'volume-off' : 'volume'" :size="20" /><span>{{ t('speaker') }}</span></button>
           <button type="button" class="mobile-member-leave" :aria-label="t('exit')" :title="t('exit')" @click="leaveVoiceWorkspace"><Icon name="door" :size="18" /></button>
         </div>
@@ -885,13 +933,15 @@
         <h2>{{ t("mobileMore") }}</h2>
         <button
           type="button"
-          :class="{ muted: microphoneMuted }"
+          :class="{ muted: microphoneMuted || microphoneUnavailable }"
+          :title="microphoneUnavailable ? t('microphonePermissionRetryHint') : undefined"
+          :aria-label="microphoneUnavailable ? t('microphonePermissionRetryHint') : undefined"
           @click="toggleMicrophone"
           ><Icon
-            :name="microphoneMuted ? 'mic-off' : 'mic'"
+            :name="microphoneMuted || microphoneUnavailable ? 'mic-off' : 'mic'"
             :size="18"
           />
-          {{ microphoneMuted ? t("unmuteMic") : t("muteMic") }}</button
+          {{ microphoneUnavailable ? t("microphonePermissionRetryHint") : microphoneMuted ? t("unmuteMic") : t("muteMic") }}</button
         >
         <button
           type="button"
@@ -902,6 +952,15 @@
           />
           {{ t("audioSettings") }}</button
         >
+        <a
+          v-if="!mobileMode"
+          class="mobile-more-link"
+          data-ws-part="voice.mobile-admin-console"
+          href="/admin"
+          target="_blank"
+          rel="noopener noreferrer"
+          :aria-label="t('adminConsoleNewTab')"
+        ><Icon name="settings" :size="18" /><span>{{ t("adminConsole") }}</span></a>
         <SkinSwitcher
           v-model="activeSkinId"
           class="mobile-skin-switcher"
@@ -983,7 +1042,7 @@
       <div class="ws-skin-mount-slot" data-ws-skin-mount="voice.workspace.overlay"></div>
     </div>
 
-    <PluginPanel ref="pluginPanelRef" :stage-target="stagePluginTarget" @stage="onPluginStage" :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" :toolbar-target="skinPluginToolbar?.element ?? pluginToolbarTarget" :rail-target="resolvedPluginRailTarget" :grouped-rail="builtinWorkspace" :presentation="skinPluginToolbar?.presentation ?? (pluginToolbarTarget ? 'drawer-below' : 'dialog')" :on-host-invoke="invokePluginHostCapability" />
+    <PluginPanel ref="pluginPanelRef" :stage-target="stagePluginTarget" @stage="onPluginStage" :session-token="pluginSession" :gateway-url="pluginVoiceSocket?.url ?? ''" :connected="voiceState.connected" :language="language" :toolbar-target="skinPluginToolbar?.element ?? pluginToolbarTarget" :rail-target="resolvedPluginRailTarget" :grouped-rail="builtinWorkspace" :presentation="skinPluginToolbar?.presentation ?? (pluginToolbarTarget ? 'drawer-below' : 'dialog')" :plugin-rail-layout="railPluginLayout" :is-mobile-viewport="isMobileViewport" :on-host-invoke="invokePluginHostCapability" @apps-change="onPluginRailAppsChange" @set-pinned="setPluginRailPinned" @reorder-pinned="reorderRailPlugins" @open-manage="railManageOpen = true" />
     <HostChrome :language="language" :connected="voiceState.connected" :plugin-library-available="voiceState.connected && Boolean(pluginSession)" :skin-launcher-mounted="Boolean(skinPluginToolbar)" :skin-surface-active="skinPluginSurfaceActive || skinRuntimePluginSurfaceActive" :mobile-menu-section="isMobileViewport && showVoiceShell && !skinPluginSurfaceActive && !skinRuntimePluginSurfaceActive ? mobileSection : undefined" />
     <IdentityImportDialog
       v-if="identityImportOpen"
@@ -1049,6 +1108,41 @@
       @submit="submitFavoriteServerDraft"
     />
 
+    <RailManageDialog
+      v-if="railManageOpen"
+      :favorites="railServersForDisplay"
+      :recents="railRecentServersForDisplay"
+      :plugins="railPluginApps"
+      :plugin-layout="railPluginLayout"
+      :customized="railCustomized"
+      :mobile="isMobileViewport"
+      :can-add-server="accessMode === 'open' && !voiceState.connecting && !serverConfigLoading && identityReady"
+      :plugin-library-available="voiceState.connected && Boolean(pluginSession)"
+      :t="t"
+      @close="railManageOpen = false"
+      @add-server="openAddServerFromManager"
+      @open-plugin-library="openPluginLibraryFromManager"
+      @unpin-server="unpinRailServer"
+      @pin-server="pinRailServer"
+      @reorder-servers="reorderRailServers"
+      @set-plugin-pinned="setPluginRailPinned"
+      @reorder-plugins="reorderRailPlugins"
+      @reset-defaults="resetRailDefaults"
+    />
+
+    <RailActionMenu
+      :open="Boolean(serverRailMenu)"
+      :title="serverRailMenu?.server.label ?? ''"
+      :subtitle="serverRailMenu?.server.address"
+      :items="serverRailMenuItems"
+      :x="serverRailMenu?.x ?? 0"
+      :y="serverRailMenu?.y ?? 0"
+      :sheet="isMobileViewport"
+      :close-label="t('close')"
+      @select="onServerRailMenuSelect"
+      @close="serverRailMenu = null"
+    />
+
     <!-- Audio settings modal -->
     <AudioSettingsDialog
       v-if="settingsOpen"
@@ -1056,6 +1150,7 @@
       :controls="audioControls"
       :microphone-error="voiceState.microphoneError"
       :platform="platformProfile"
+      @retry-microphone="handleMicrophoneRetry"
       @update:accompaniment-while-hidden="setAccompanimentWhileHidden"
       :t="t"
       :localized-message="localizedMessage"
@@ -1107,6 +1202,7 @@ import VisitorCount from "../components/web-client/VisitorCount.vue";
 import ScreenShareSettingsDialog from "../components/web-client/ScreenShareSettingsDialog.vue";
 import ScreenSharePlayer from "../components/web-client/ScreenSharePlayer.vue";
 import AudioDock from "../components/web-client/AudioDock.vue";
+import MicrophonePermissionNotice from "../components/web-client/MicrophonePermissionNotice.vue";
 import WhisperControls from "../components/web-client/WhisperControls.vue";
 import AudioSettingsDialog from "../components/web-client/AudioSettingsDialog.vue";
 import ChannelPasswordDialog from "../components/web-client/ChannelPasswordDialog.vue";
@@ -1118,6 +1214,10 @@ import ChatPanel from "../components/web-client/ChatPanel.vue";
 import WebClientHeader from "../components/web-client/WebClientHeader.vue";
 import IdentityImportDialog from "../components/web-client/IdentityImportDialog.vue";
 import FavoriteServerDialog, { type FavoriteServerDraft } from "../components/web-client/FavoriteServerDialog.vue";
+import RailManageDialog from "../components/web-client/RailManageDialog.vue";
+import RailActionMenu, { type RailActionMenuItem } from "../components/web-client/RailActionMenu.vue";
+import { useWebClientRailCustomization } from "../composables/useWebClientRailCustomization.js";
+import { useRailSortable, type RailMenuPoint } from "../composables/useRailSortable.js";
 import { usePublicSkin } from "../composables/usePublicSkin.js";
 import { useSkinEditorMode } from "../services/skin-editor-mode.js";
 import { useWebClientIdentity } from "../composables/useWebClientIdentity.js";
@@ -1142,7 +1242,8 @@ import { useWebClientPublicConfig } from "../composables/useWebClientPublicConfi
 import { useWebClientServerHistory } from "../composables/useWebClientServerHistory.js";
 import { getInitialLanguage, type Language } from "../i18n/web-client.js";
 import { clearLocalData as clearStoredLocalData, isLocalPersistenceAvailable, loadLocalPreferences, loadStoredIdentity, removeStoredIdentity, saveLocalPreferences, saveStoredIdentity, type FavoriteServer } from "../services/local-persistence.js";
-import { isQuickServerAddressLabel, quickServerTargetsEqual, type QuickServer } from "../services/quick-servers.js";
+import { isQuickServerAddressLabel, quickServerTargetKey, quickServerTargetsEqual, type QuickServer } from "../services/quick-servers.js";
+import { orderRailServers, type RailPluginOption } from "../services/rail-layout.js";
 import { requestIdentityProviderLogin as dispatchIdentityProviderLogin } from "../services/identity-provider.js";
 import type { InstalledSkin, SkinHomeCopy } from "../services/skin-pack.js";
 import { isPublicSkinEnabled } from "../services/skin-catalog.js";
@@ -1191,6 +1292,12 @@ const {
   selectedOutputDeviceId,
   outputDeviceSupported,
   audioPermission,
+  microphonePermissionState,
+  microphonePermissionFailure,
+  microphonePermissionRetryPending,
+  microphoneGuidanceTarget,
+  microphoneReady,
+  microphoneUnavailable,
   audioContextState,
   microphoneProcessing,
   identityMaterial,
@@ -1234,6 +1341,8 @@ const {
   setWhisperTargets,
   setWhisperActive,
   setMicrophoneMuted,
+  retryMicrophonePermission,
+  primeMicrophonePermission,
   accompanimentActive,
   accompanimentErrorCode,
   accompanimentWhileHidden,
@@ -1361,14 +1470,16 @@ const {
   readFile: readIdentityFile, submit: importIdentity, exportIdentity,
 } = useWebClientIdentity({ identityMaterial, rememberIdentity, t, showToast });
 const {
-  quickServers,
+  favoriteServers,
   recentServers,
+  quickServers,
   isFavorite,
   loadSavedServers,
   recordCurrentServer,
   updateCurrentServerIdentity,
   selectLocalServer,
   saveFavoriteServer,
+  removeFavoriteServer,
   toggleFavorite,
   toggleQuickServerFavorite,
   clearServerHistory,
@@ -1460,6 +1571,9 @@ const skinHomeFeatures = computed(() => {
 const audioControls = useWebClientAudioControls({
   settingsOpen,
   microphoneMuted,
+  microphoneUnavailable,
+  microphonePermissionRetryPending,
+  retryMicrophonePermission: handleMicrophoneRetry,
   noiseSuppressionMode,
   inputVolume,
   voxThreshold,
@@ -1497,7 +1611,7 @@ function reconnectMobile(): void {
   reconnectNow(inviteToken.value);
 }
 const { toggleMicrophone, stopWhisperTalk } = audioControls;
-const audioDockState = { microphoneMuted, inputVolume, outputVolume, outputMuted, noiseSuppressionMode, accompanimentActive, backgroundCallActive };
+const audioDockState = { microphoneMuted, microphoneUnavailable, inputVolume, outputVolume, outputMuted, noiseSuppressionMode, accompanimentActive, backgroundCallActive };
 const audioSettingsState = {
   backgroundCallActive,
   backgroundCallInterrupted,
@@ -1507,6 +1621,12 @@ const audioSettingsState = {
   selectedOutputDeviceId,
   outputDeviceSupported,
   audioPermission,
+  microphonePermissionState,
+  microphonePermissionFailure,
+  microphonePermissionRetryPending,
+  microphoneGuidanceTarget,
+  microphoneReady,
+  microphoneUnavailable,
   audioContextState,
   microphoneProcessing,
   microphoneMuted,
@@ -1523,6 +1643,37 @@ const audioSettingsState = {
   testAudioDryUrl,
   accompanimentWhileHidden,
 };
+
+const microphoneNoticeDismissed = ref(false);
+watch(microphonePermissionFailure, () => {
+  microphoneNoticeDismissed.value = false;
+});
+watch(microphoneUnavailable, (unavailable, previous) => {
+  // A new session that is still missing the microphone should show the notice again.
+  if (unavailable && !previous) microphoneNoticeDismissed.value = false;
+});
+watch(microphonePermissionRetryPending, (pending, previous) => {
+  // A retry started from the mic dock should bring the notice back if it still fails.
+  if (previous && !pending && microphoneUnavailable.value) microphoneNoticeDismissed.value = false;
+});
+
+function handleMicrophoneRetry(): Promise<boolean> {
+  microphoneNoticeDismissed.value = false;
+  // retryMicrophonePermission() must run synchronously inside the click so the
+  // browser still treats the permission prompt as user-initiated.
+  const pending = retryMicrophonePermission();
+  void pending.then((ok) => {
+    if (!ok && voiceState.connected) showToast(t("microphonePermissionStillBlocked"));
+  });
+  return pending;
+}
+// Success toasts belong to the unavailable -> available transition so manual
+// retries and site-setting auto-recovery report once, while a normal first
+// join (never unavailable) stays quiet.
+watch(microphoneUnavailable, (unavailable, previous) => {
+  if (!previous || unavailable || !voiceState.connected || !microphoneReady.value) return;
+  showToast(t(microphoneMuted.value ? "microphonePermissionRestoredMuted" : "microphonePermissionRestored"));
+});
 
 
 function initialServerTarget() {
@@ -1650,7 +1801,10 @@ const {
   channelPasswordDialog,
   serverPasswordDialog,
   chatTab,
-  beforeConnect: enableScreenWakeLockForSession,
+  beforeConnect: () => {
+    primeMicrophonePermission();
+    enableScreenWakeLockForSession();
+  },
   connect,
   disconnect,
   switchChannel,
@@ -1662,6 +1816,16 @@ const {
   showToast,
   t,
 });
+
+const railCustomization = useWebClientRailCustomization({
+  favoriteServerIds: computed(() => favoriteServers.value.map(server => server.id)),
+  targetKey: computed(() => quickServerTargetKey(currentServerTarget())),
+});
+const railManageOpen = ref(false);
+const railPluginApps = shallowRef<RailPluginOption[]>([]);
+const railPluginLayout = computed(() => railCustomization.currentPluginLayout.value);
+const railCustomized = computed(() => railCustomization.layout.value.serverOrder.length > 0
+  || Object.keys(railCustomization.layout.value.pluginLayouts).length > 0);
 
 const voiceWorkspace = useVoiceWorkspace({
   enabled: computed(() => activeSkin.value?.workspace?.apiVersion === 1 && activeSkin.value.workspace.mode === "persistent"),
@@ -1706,6 +1870,27 @@ const quickServersForDisplay = computed(() => quickServers.value.map((server) =>
     serverIcon: liveInfo ? (liveInfo.icon || undefined) : server.serverIcon,
   };
 }));
+
+const favoriteServersForDisplay = computed(() => quickServersForDisplay.value.filter(server => server.isFavorite));
+const railRecentServersForDisplay = computed(() => quickServersForDisplay.value.filter(server => !server.isFavorite));
+const serverRailListRef = ref<HTMLElement | null>(null);
+const serverRailMenu = ref<{ server: QuickServer; x: number; y: number } | null>(null);
+const serverRailSort = useRailSortable({
+  container: serverRailListRef,
+  itemSelector: "[data-rail-drag-id]",
+  onReorder: ids => railCustomization.setServerOrder(ids),
+  onContext: (id, point) => {
+    const server = favoriteServersForDisplay.value.find(item => item.id === id);
+    if (server) openServerRailMenuAt(server, point);
+  },
+});
+const railServersForDisplay = computed(() => serverRailSort.applyPreview(
+  orderRailServers(favoriteServersForDisplay.value, railCustomization.serverOrder.value),
+));
+const serverRailMenuItems = computed<RailActionMenuItem[]>(() => serverRailMenu.value ? [
+  { id: "unpin", label: t("railRemoveFromRail"), icon: "star" },
+  { id: "manage", label: t("railManageTitle"), icon: "sliders" },
+] : []);
 
 function connectQuickServer(server: QuickServer): void {
   if (serverConfigLoading.value || !identityReady.value) return;
@@ -1765,6 +1950,88 @@ function leaveVoiceWorkspace(): void {
 function toggleQuickFavorite(server: QuickServer): void {
   void toggleQuickServerFavorite(server);
 }
+
+async function unpinRailServer(id: string): Promise<void> {
+  try {
+    await removeFavoriteServer(id);
+    railCustomization.forgetServer(id);
+    showToast(t("railServerRemovedToast"));
+  } catch {
+    showToast(t("railUpdateError"));
+  }
+}
+
+async function pinRailServer(server: QuickServer): Promise<void> {
+  try {
+    await saveFavoriteServer(server.address, server.label, server.nickname ?? "", server.lastChannelHint?.name ?? "");
+    showToast(t("railPinnedToast"));
+  } catch {
+    showToast(t("railUpdateError"));
+  }
+}
+
+function reorderRailServers(ids: string[]): void {
+  railCustomization.setServerOrder(ids);
+}
+
+function onPluginRailAppsChange(apps: RailPluginOption[]): void {
+  railPluginApps.value = apps;
+}
+
+function setPluginRailPinned(id: string, pinned: boolean): void {
+  const previous = railCustomization.layout.value;
+  railCustomization.setPluginPinned(id, pinned);
+  if (railCustomization.layout.value === previous) return;
+  showToast(t(pinned ? "railPinnedToast" : "railPluginUnpinnedToast"));
+}
+
+function reorderRailPlugins(ids: string[]): void {
+  railCustomization.setPluginOrder(ids);
+}
+
+function resetRailDefaults(): void {
+  railCustomization.resetDefaults();
+  showToast(t("railResetDoneToast"));
+}
+
+function openAddServerFromManager(): void {
+  railManageOpen.value = false;
+  void nextTick(() => openFavoriteServerDialog());
+}
+
+function openPluginLibraryFromManager(): void {
+  railManageOpen.value = false;
+  void nextTick(() => pluginPanelRef.value?.openLibrary());
+}
+
+function openServerRailMenu(event: MouseEvent, server: QuickServer): void {
+  if (serverRailMenu.value?.server.id === server.id) return;
+  const element = event.currentTarget instanceof HTMLElement ? event.currentTarget : event.target instanceof HTMLElement ? event.target : null;
+  const rect = element?.getBoundingClientRect();
+  const x = event.clientX || (rect ? rect.left + rect.width / 2 : 24);
+  const y = event.clientY || (rect ? rect.top + rect.height / 2 : innerHeight - 24);
+  openServerRailMenuAt(server, { clientX: x, clientY: y });
+}
+
+function openServerRailMenuAt(server: QuickServer, point: RailMenuPoint): void {
+  if (serverRailMenu.value?.server.id === server.id) return;
+  serverRailMenu.value = { server, x: Math.round(point.clientX), y: Math.round(point.clientY) };
+}
+
+function onServerRailMenuSelect(action: string): void {
+  const server = serverRailMenu.value?.server;
+  serverRailMenu.value = null;
+  if (!server) return;
+  if (action === "unpin") void unpinRailServer(server.id);
+  else if (action === "manage") railManageOpen.value = true;
+}
+
+watch(showVoiceShell, visible => {
+  if (!visible) {
+    railManageOpen.value = false;
+    serverRailMenu.value = null;
+  }
+});
 
 function openFavoriteServerDialog(): void {
   if (accessMode.value !== "open") {
@@ -2341,11 +2608,11 @@ const skinPluginWidgets = {
     ? h("div", { class: "mobile-voice-controls", role: "toolbar", "aria-label": t("desktopAudioControls") }, [
       h("button", {
         type: "button",
-        class: ["mobile-voice-toggle", "mobile-microphone-toggle", microphoneMuted.value && "muted"],
-        "aria-label": t("microphone"),
-        "aria-pressed": !microphoneMuted.value,
+        class: ["mobile-voice-toggle", "mobile-microphone-toggle", (microphoneMuted.value || microphoneUnavailable.value) && "muted"],
+        "aria-label": microphoneUnavailable.value ? t("microphonePermissionRetryHint") : t("microphone"),
+        "aria-pressed": microphoneUnavailable.value ? undefined : !microphoneMuted.value,
         onClick: toggleMicrophone,
-      }, [h(Icon, { name: microphoneMuted.value ? "mic-off" : "mic", size: 20 }), h("span", null, t("microphone"))]),
+      }, [h(Icon, { name: microphoneMuted.value || microphoneUnavailable.value ? "mic-off" : "mic", size: 20 }), h("span", null, t("microphone"))]),
       h("button", {
         type: "button",
         class: ["mobile-voice-toggle", "mobile-output-toggle", outputMuted.value && "muted"],
@@ -2574,6 +2841,10 @@ async function clearBrowserData(): Promise<void> {
   voiceWorkspace.reset();
   await clearStoredLocalData();
   workspaceSizing.clear();
+  railCustomization.clear();
+  railPluginApps.value = [];
+  railManageOpen.value = false;
+  serverRailMenu.value = null;
   for (const key of ["webspeak:nickname", "webspeak:language", "webspeak:theme", "webspeak:active-skin", "webspeak:skin-choice", "webspeak:input-device", "webspeak:output-device", "webspeak:remember-identity"]) localStorage.removeItem(key);
   await publicSkin.reset();
   identityMaterial.value = "";
