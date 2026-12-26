@@ -1396,7 +1396,7 @@ test("desktop accompaniment resumes for a muted microphone, even if stats are de
   assert.equal(mixSources().length, 0);
 });
 
-test("desktop accompaniment preference persists without changing another control", async () => {
+test("voice transport and desktop accompaniment preferences persist independently", async () => {
   let stored;
   // Exercise the real preference transaction and simulate reopening the page.
   const database = {
@@ -1443,12 +1443,24 @@ test("desktop accompaniment preference persists without changing another control
     ({ useVoiceWebSocket } = await isolatedVite.ssrLoadModule("/src/composables/useVoiceWebSocket.ts"));
     createVoiceWithPlatform("desktop");
     await nextTurn();
+    voice.voiceTransport.setPreference("websocket");
+    await nextTurn();
     voice.setAccompanimentWhileHidden(true);
     await nextTurn();
     assert.equal(stored?.accompanimentWhileHidden, true);
+    assert.equal(stored?.voiceTransport, "websocket");
+    createVoiceWithPlatform("desktop");
+    const socket = await connect();
+    socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+    await nextTurn();
+    assert.equal(voice.voiceTransport.preference, "websocket");
+    assert.equal(TestPeer.instances.length, 0);
+    assertCompatibilityAudio(socket);
+    assert.equal(voice.accompanimentWhileHidden.value, true);
+    stored.voiceTransport = "unknown";
     createVoiceWithPlatform("desktop");
     await nextTurn();
-    assert.equal(voice.accompanimentWhileHidden.value, true);
+    assert.equal(voice.voiceTransport.preference, "auto");
   } finally {
     voiceScope.stop();
     useVoiceWebSocket = originalComposable;
@@ -1739,12 +1751,153 @@ test("OS playback resume and page restoration never unmute a native call", async
 test("an unadvertised WebRTC session stays on compatibility audio without a failure banner", async () => {
   const socket = await connect();
   socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: false, webrtcUnavailableReason: "NO_MEDIA_PATH" });
+  voice.voiceTransport.setPreference("webrtc");
+  assert.equal(voice.voiceTransport.webRtcAvailable, false);
   await nextTurn();
   assert.equal(TestPeer.instances.length, 0);
   assert.equal(voice.state.audioNoticeCode, "");
   assert.equal(voice.state.webrtcReconnecting, false);
   assertCompatibilityAudio(socket);
   assert.equal((await audioSample(socket)).transport, "websocket");
+});
+
+test("voice mode switches live without rejoining or losing the microphone and mute state", async () => {
+  const stream = microphoneStream();
+  let acquisitions = 0;
+  navigator.mediaDevices.getUserMedia = async () => { acquisitions++; return stream; };
+  const { socket, peer } = await connectWebRtc();
+  assert.equal(voice.voiceTransport.preference, "auto");
+  voice.voiceTransport.setPreference("webrtc");
+  assert.equal(TestPeer.instances.length, 1, "a working peer is reused");
+  voice.setMicrophoneMuted(true);
+  voice.voiceTransport.setPreference("websocket");
+  assert.equal(peer.connectionState, "closed");
+  assert.equal(voice.backgroundCallAvailable.value, false);
+  assert.equal(voice.microphoneMuted.value, true);
+  assert.equal(stream.track.enabled, false);
+  assert.equal(socket.messages.filter(message => message.type === "webrtcStop").length, 1);
+  assert.equal((await audioSample(socket)).transport, "websocket");
+  voice.setMicrophoneMuted(false);
+  assert.equal(stream.track.enabled, true);
+  assertCompatibilityAudio(socket);
+  await voice.reconnectWebRtc();
+  assert.equal(TestPeer.instances.length, 1, "manual retry respects WebSocket mode");
+  voice.voiceTransport.setPreference("auto");
+  await nextTurn();
+  assert.equal(TestPeer.instances.length, 2);
+  assertCompatibilityAudio(socket);
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "new-peer" } } });
+  await nextTurn();
+  assertNoCompatibilityAudio(socket);
+  assert.equal(voice.backgroundCallAvailable.value, true);
+  assert.equal((await audioSample(socket)).transport, "webrtc");
+  assert.equal(acquisitions, 1);
+  assert.equal(TestSocket.instances.length, 1);
+  assert.equal(voice.state.tsClientId, 1);
+});
+
+test("rapid voice mode changes ignore answers and errors queued for the previous offer", async () => {
+  const { socket } = await connectWebRtc({ negotiateOnly: true });
+  const first = socket.messages.find(message => message.type === "webrtcOffer");
+  voice.voiceTransport.setPreference("websocket");
+  voice.voiceTransport.setPreference("auto");
+  await nextTurn();
+  const second = socket.messages.filter(message => message.type === "webrtcOffer").at(-1);
+  const peer = TestPeer.instances.at(-1);
+  socket.receive({ type: "webrtcAnswer", requestId: first.requestId, payload: { sdp: { type: "answer", sdp: "stale" } } });
+  await nextTurn();
+  assert.equal(peer.remoteDescription, null);
+  socket.receive({ type: "webrtcError", requestId: first.requestId, code: "WEBRTC_NEGOTIATION_FAILED" });
+  await nextTurn();
+  assert.notEqual(peer.connectionState, "closed");
+  assertCompatibilityAudio(socket);
+  assert.equal(typeof first.requestId, "string");
+  assert.notEqual(first.requestId, second.requestId);
+  socket.receive({ type: "webrtcAnswer", requestId: second.requestId, payload: { sdp: { type: "answer", sdp: "current" } } });
+  await nextTurn();
+  assert.equal(peer.remoteDescription.sdp, "current");
+  assertNoCompatibilityAudio(socket);
+});
+
+test("a gateway disabling WebRTC falls back immediately without relay or preference retries", async t => {
+  voice.voiceTransport.setPreference("webrtc");
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true,
+    voiceIceServers: [{ urls: ["turn:turn.example.com:3478"], username: "test", credential: "test" }] });
+  await nextTurn();
+  const offer = socket.messages.find(message => message.type === "webrtcOffer");
+  const schedule = t.mock.method(window, "setTimeout");
+  socket.receive({ type: "webrtcError", requestId: offer.requestId, code: "WEBRTC_DISABLED" });
+  await nextTurn();
+  assert.equal(TestPeer.instances.at(-1).connectionState, "closed");
+  assert.equal(voice.state.webrtcReconnecting, false);
+  assert.equal(voice.state.audioNoticeCode, "WEBRTC_FAILED");
+  assertCompatibilityAudio(socket);
+  assert.ok(!schedule.mock.calls.some(call => [3_000, 10_000].includes(call.arguments[1])));
+});
+
+test("WebRTC preference retries once after fallback while WebSocket keeps carrying audio", async t => {
+  const retries = [];
+  const schedule = window.setTimeout.bind(window);
+  t.mock.method(window, "setTimeout", (callback, ms) => {
+    if (ms === 10_000) retries.push(callback);
+    return schedule(callback, ms);
+  });
+  voice.voiceTransport.setPreference("webrtc");
+  const { socket } = await connectWebRtc();
+  const failure = { type: "webrtcError", code: "WEBRTC_CONNECTION_FAILED" };
+  socket.receive(failure);
+  assert.equal(retries.length, 1);
+  assertCompatibilityAudio(socket);
+  retries[0]();
+  await nextTurn();
+  assert.equal(TestPeer.instances.length, 2);
+  assertCompatibilityAudio(socket);
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "recovered" } } });
+  await nextTurn();
+  assertNoCompatibilityAudio(socket);
+  socket.receive(failure);
+  assert.equal(retries.length, 2, "a successful recovery re-arms the next outage's retry");
+  retries[1]();
+  await nextTurn();
+  assert.equal(TestPeer.instances.length, 3);
+  socket.receive(failure);
+  assert.equal(retries.length, 2, "an unreachable peer must not start a retry loop");
+  assert.equal(voice.state.webrtcReconnecting, false);
+  assertCompatibilityAudio(socket);
+  voice.voiceTransport.setPreference("auto");
+  voice.voiceTransport.setPreference("webrtc");
+  await nextTurn();
+  socket.receive(failure);
+  assert.equal(retries.length, 3);
+  voice.voiceTransport.setPreference("websocket");
+  retries[2]();
+  await nextTurn();
+  assert.equal(TestPeer.instances.length, 4, "an obsolete automatic retry cannot override the mode");
+  assert.equal(voice.state.audioNoticeCode, "");
+});
+
+test("WebSocket mode cancels a pending TURN retry and ignores late negotiation messages", async t => {
+  const schedule = window.setTimeout.bind(window);
+  let retry;
+  t.mock.method(window, "setTimeout", (callback, ms) => {
+    if (ms === 3_000) retry = callback;
+    return schedule(callback, ms);
+  });
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true,
+    voiceIceServers: [{ urls: ["turn:turn.example.com:3478"], username: "test", credential: "test" }] });
+  await nextTurn();
+  socket.receive({ type: "webrtcError", code: "WEBRTC_CONNECTION_FAILED" });
+  assert.equal(voice.state.webrtcReconnecting, true);
+  voice.voiceTransport.setPreference("websocket");
+  retry();
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "late" } } });
+  await nextTurn();
+  assert.equal(voice.state.webrtcReconnecting, false);
+  assert.equal(voice.state.audioNoticeCode, "");
+  assert.equal(TestPeer.instances.length, 1);
+  assertCompatibilityAudio(socket);
 });
 
 test("the WebRTC failure banner compiles with a localized in-session reconnect action", async () => {
@@ -1829,6 +1982,48 @@ test("confirmed and rejected commands release deadlines and preserve server erro
   socket.receive({ type: "error", requestId: socket.messages.at(-1).requestId,
     error: { code: "PERMISSION_DENIED", message: "Permission denied" } });
   await rejected;
+  assert.equal(timers.active.size, 0);
+});
+
+test("a stale or mismatched channel confirmation cannot commit a switch or clear another error", async () => {
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, members: [] });
+  let settled = false;
+  const switching = voice.switchChannel("2").then(() => { settled = true; });
+  const { requestId } = socket.messages.at(-1);
+  socket.receive({ type: "error", error: { code: "CHANNEL_FULL", message: "Full" } });
+  socket.receive({ type: "channelSwitched", requestId: "stale", channelId: "3" });
+  socket.receive({ type: "channelSwitched", requestId, channelId: "3" });
+  socket.receive({ type: "commandCompleted", requestId });
+  await nextTurn();
+  const previous = { settled, error: voice.state.errorCode, channel: voice.state.channelSwitchedChannelId };
+  socket.receive({ type: "channelSwitched", requestId, channelId: "2" });
+  await switching;
+  assert.deepEqual(previous, { settled: false, error: "CHANNEL_FULL", channel: "" });
+  assert.equal(voice.state.channelSwitchedChannelId, "2");
+});
+
+test("channel switches wait for their matching gateway acknowledgement and return correlated failures", async t => {
+  const socket = await connect();
+  await assert.rejects(voice.switchChannel("2"), { code: "SESSION_NOT_READY" });
+  socket.receive({ type: "connected", tsClientId: 1, members: [] });
+  const timers = controlRequestTimers(t);
+  let settled = false;
+  const switching = voice.switchChannel("2", "secret").then(() => { settled = true; });
+  const request = socket.messages.at(-1);
+  assert.equal(request.type, "switchChannel");
+  assert.deepEqual(request.payload, { channelId: "2", password: "secret" });
+  assert.ok(request.requestId);
+  socket.receive({ type: "channelSwitched", requestId: "other-request", channelId: "2" });
+  await nextTurn();
+  assert.equal(settled, false);
+  assert.equal(timers.active.size, 1);
+  socket.receive({ type: "channelSwitched", requestId: request.requestId, channelId: "2" });
+  await switching;
+  assert.equal(timers.active.size, 0);
+  const denied = assert.rejects(voice.switchChannel("3"), { code: "CHANNEL_PASSWORD_REQUIRED" });
+  socket.receive({ type: "error", requestId: socket.messages.at(-1).requestId, error: { code: "CHANNEL_PASSWORD_REQUIRED", message: "Password required" } });
+  await denied;
   assert.equal(timers.active.size, 0);
 });
 
@@ -3547,7 +3742,7 @@ test("v3 negotiation sends audioCaps and plays one batched tunnel message", asyn
   assert.equal(AudioDecoderStub.instances.length, decodersBefore + 1, "one batch creates one decoder for the remote speaker");
 });
 
-test("v4 compat audio socket opens from a ticket, ignores terminal 4009 and closes when WebRTC becomes ready", async () => {
+test("v4 compat audio socket opens from a ticket, backs off on 4009 and closes when WebRTC becomes ready", async () => {
   const socket = await connect();
   socket.receive({
     type: "connected", tsClientId: 1, voiceProfile: "adaptive",
@@ -3562,10 +3757,8 @@ test("v4 compat audio socket opens from a ticket, ignores terminal 4009 and clos
   const first = TestSocket.instances.at(-1);
   assert.equal(first.url, "wss://gateway.example/ws/compat-audio?ticket=compat-1");
   first.onopen?.();
-  const timersBeforeTerminal = browserTimers.size;
   first.close(4009, "WEBRTC_ACTIVE");
   assert.equal(first.readyState, TestSocket.CLOSED);
-  assert.ok(browserTimers.size <= timersBeforeTerminal, "terminal 4009 clears heartbeats without scheduling a reconnect");
 
   assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 1);
   socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
@@ -3577,7 +3770,46 @@ test("v4 compat audio socket opens from a ticket, ignores terminal 4009 and clos
   await nextTurn();
   assert.equal(second.readyState, TestSocket.CLOSED, "WebRTC ready closes the compatibility socket to prevent dual audio");
   assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 2, "closing on WebRTC ready must not schedule another ticket request");
+  socket.receive({ type: "compatDownlinkTicket", ticket: "late", expiresAt: Date.now() + 30_000 });
+  assert.equal(TestSocket.instances.at(-1), second);
+  voice.voiceTransport.setPreference("websocket");
+  assert.equal(socket.messages.filter(message => message?.type === "compatDownlinkTicket").length, 3);
+  socket.receive({ type: "compatDownlinkTicket", ticket: "restored", expiresAt: Date.now() + 30_000 });
+  assert.equal(TestSocket.instances.at(-1).url, "wss://gateway.example/ws/compat-audio?ticket=restored");
 });
+
+for (const renegotiate of [false, true]) {
+  const mode = renegotiate ? "during a new negotiation" : "after switching to WebSocket";
+  test(`a late WEBRTC_ACTIVE close restores the v4 downlink ${mode}`, async t => {
+    t.mock.method(Math, "random", () => 0);
+    const socket = await connect();
+    socket.receive({ type: "connected", tsClientId: 1, voiceProfile: "adaptive", webrtcAvailable: true,
+      audioDownlinkVersions: [4], audioUplinkCodecs: ["pcm"] });
+    await nextTurn();
+    const timers = new Map();
+    t.mock.method(window, "setTimeout", (callback, ms) => {
+      timers.set(ms, callback);
+      return ms;
+    });
+    t.mock.method(window, "clearTimeout", id => timers.delete(id));
+    socket.receive({ type: "audioConfig", downlinkVersion: 4, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+    socket.receive({ type: "compatDownlinkTicket", ticket: "initial", expiresAt: Date.now() + 30_000 });
+    const compat = TestSocket.instances.at(-1);
+    voice.voiceTransport.setPreference("websocket");
+    if (renegotiate) {
+      voice.voiceTransport.setPreference("auto");
+      await nextTurn();
+      assert.equal(voice.state.webrtcReconnecting, true);
+    }
+    compat.close(4009, "WEBRTC_ACTIVE");
+    assert.ok(timers.has(1_000), "keep downlink available while the new peer is not connected");
+    timers.get(1_000)();
+    assert.equal(socket.messages.filter(message => message.type === "compatDownlinkTicket").length, 2);
+    socket.receive({ type: "compatDownlinkTicket", ticket: "recovered", expiresAt: Date.now() + 30_000 });
+    assert.match(TestSocket.instances.at(-1).url, /ticket=recovered$/);
+    assert.equal(voice.state.connected, true);
+  });
+}
 
 test("v4 compat audio heartbeat only rebuilds after two consecutive missed pong cycles", async () => {
   const socket = await connect();
@@ -3844,6 +4076,38 @@ const availableDevices = [
   ...["mic-a", "mic-b"].map(deviceId => ({ deviceId, kind: "audioinput", label: deviceId, groupId: "" })),
   ...["speaker-a", "speaker-b"].map(deviceId => ({ deviceId, kind: "audiooutput", label: deviceId, groupId: "" })),
 ];
+
+test("a switch to WebRTC during microphone replacement keeps a live sender on the new device", async () => {
+  navigator.mediaDevices.enumerateDevices = async () => availableDevices;
+  voice.voiceTransport.setPreference("websocket");
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, webrtcAvailable: true });
+  await nextTurn();
+  const pendingDevice = deferred();
+  navigator.mediaDevices.getUserMedia = () => pendingDevice.promise;
+  const replacement = voice.setInputDevice("mic-b");
+  await nextTurn();
+  voice.voiceTransport.setPreference("auto");
+  await nextTurn();
+  const answer = () => {
+    const offer = socket.messages.filter(message => message.type === "webrtcOffer").at(-1);
+    socket.receive({ type: "webrtcAnswer", requestId: offer.requestId, payload: { sdp: { type: "answer", sdp: "connected" } } });
+  };
+  answer();
+  await nextTurn();
+  const next = microphoneStream();
+  pendingDevice.resolve(next);
+  await replacement;
+  const peer = TestPeer.instances.at(-1);
+  if (!peer.remoteDescription) answer();
+  await nextTurn();
+  assert.equal(peer.connectionState, "connected");
+  assert.equal(peer.sender.track.readyState, "live");
+  document.visibilityState = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTurn();
+  assert.equal(peer.sender.track, next.track);
+});
 
 test("an old input switch failure cannot roll back a newer microphone selection", async () => {
   navigator.mediaDevices.enumerateDevices = async () => availableDevices;
