@@ -201,17 +201,20 @@ Oben unter **Administration → Server → Netzwerk** wird der **Ingress-Modus**
 
 ### ICE-Kandidaten für Bildschirmfreigabe
 
-Die Medien der Bildschirmfreigabe versuchen weiterhin eine direkte Browser-zu-Browser-Verbindung; WebSpeak leitet nur die Signalisierung weiter. Standardmäßig werden die öffentlichen TeamSpeak-STUN-Dienste zur Ermittlung öffentlicher Kandidaten verwendet. STUN überträgt keine Medien. Ein autorisierter externer TURN-Dienst kann über `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` als JSON-Array konfiguriert werden, zum Beispiel:
+Browser versuchen zuerst eine direkte WebRTC-Verbindung. Standardmäßig werden die öffentlichen TeamSpeak-STUN-Dienste zur Ermittlung öffentlicher Kandidaten verwendet. STUN überträgt keine Medien. Ein autorisierter externer TURN-Dienst kann über `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` als JSON-Array konfiguriert werden, zum Beispiel:
 
 ```json
 [{"urls":"stun:turn.teamspeak.com:3478"},{"urls":"turns:turn.example.com:5349","username":"<username>","credential":"<credential>"}]
 ```
 
-Mit TURN kann die Medienübertragung diesen externen Dienst verwenden, aber niemals das WebSpeak-Gateway. Ohne TURN werden nur direkte ICE-Pfade und STUN verwendet.
+TURN kann Medien über einen externen Dienst leiten. Die SFU des Gateways lässt sich separat abschalten.
 
-### Plattformübergreifendes P2P-Bildschirmteilen
+### Plattformübergreifende Bildschirmfreigabe
 
-Browsernutzer und native TeamSpeak-6-Clients können Bildschirmfreigaben gegenseitig erkennen, starten und ansehen. Zwischen Browsern sowie zwischen Browser und nativem Client werden die Bildschirmmedien möglichst über eine direkte WebRTC/ICE-Peer-to-Peer-Verbindung übertragen; WebSpeak übernimmt Sitzungsberechtigung, Freigabestatus und SDP-/ICE-Signalisierung, transportiert aber keine Bildschirmmedien. Die Oberfläche zeigt Live-Status und Zuschauerzahl und bietet Lautstärke-, Vollbild- und Beenden-Steuerung. Für die Aufnahme stehen bis zu 1080p und 60 FPS sowie WebRTC-Statistiken zur Verfügung.
+Browser und native TeamSpeak-6-Clients können gegenseitig ihren Bildschirm teilen. Neue Profile verwenden 1080p mit bis zu 60 FPS, flüssige Bewegung und adaptive Bitrate. Verfügbar sind Originalgröße, 720p, 1080p, 1440p und 4K sowie automatische Codecwahl, H.264, VP8 und AV1. Native Empfänger bevorzugen VP8. Ton im Browser auswählen (Standardlimit 128 kbit/s). Player und Leistungsanzeige zeigen die tatsächliche Übertragung. Bei zwei aufeinanderfolgenden Überlastungen von je etwa zwei Sekunden reduziert die Automatik einmal pro Freigabe von 60 auf 30 FPS oder bei niedrigerer Bildrate die Auflösung.
+
+- **Zuschauer-Relay** ist standardmäßig aktiv. Sobald zwei direkte Verbindungen bestehen, können direkt verbundene Zuschauer mit laufendem Bild ihre Upload-Bandbreite automatisch für bis zu zwei weitere Zuschauer im selben Kanal nutzen. Diese leiten das Signal nicht weiter. Die Schaltfläche mit dem Personensymbol zeigt die Anzahl an und schaltet das Relay aus oder ein. Der Browser merkt sich die Auswahl. Fällt ein Relay aus, werden andere verfügbare Wege versucht.
+- **Gateway-SFU** ist bei aktiviertem WebRTC und verfügbarem Medienpfad automatisch aktiv. Zum Abschalten `WEBSPEAK_SCREEN_SFU=0` setzen und das Gateway neu starten. UDP-Portbereich und öffentliche Adresse oder TURN prüfen. Bei Verbindungsproblemen kann das Gateway Bild und Ton empfangen und einen VP8/Opus-Stream an bis zu acht Zuschauer weiterleiten. Ausgehende Bandbreite einplanen. Pro Prozess sind 24 SFU-Endpunkte inklusive Sendern möglich.
 
 ### Relay-Modus
 
@@ -349,6 +352,16 @@ Unter `/admin/plugins` die erweiterten Einstellungen des Plugins öffnen und die
 ## Änderungsprotokoll
 
 <a id="latest-release-notes"></a>
+
+### [v0.3.7](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.7) · 2026-12-27
+
+**Automatische Weiterleitung bei der Bildschirmfreigabe**
+
+- **Das Zuschauer-Relay ist standardmäßig aktiv.** Sobald das Bild ankommt, können direkt verbundene Zuschauer über ihren Upload automatisch bis zu zwei weitere Zuschauer im selben Kanal versorgen. Die Schaltfläche mit dem Personensymbol zeigt die Anzahl an. Ein Klick deaktiviert das Relay. Der Browser merkt sich die Auswahl.
+- **Bildqualität.** Die Voreinstellung für neue Nutzer ist 1080p mit 60 FPS. H.264, VP8 und AV1 stehen zur Wahl. Der Player zeigt Bildrate und Übertragungsweg an. Bei anhaltender Überlastung des Encoders kann die Qualität einmal automatisch sinken, ohne das Fenster neu auszuwählen.
+- **Gateway als Reserve.** Wenn Direktverbindung und Zuschauer-Relay scheitern, empfängt und verteilt die SFU bei funktionsfähigem WebRTC die geteilten Bild- und Tondaten. Das kostet Serverbandbreite. Zum Abschalten `WEBSPEAK_SCREEN_SFU=0` setzen und das Gateway neu starten.
+- **Sprache und Verbindung.** Der Transport lässt sich im Sprachstatus wechseln. Mikrofonberechtigungen, Audiowiedergabe im Kompatibilitätsmodus und Cloudflare Tunnel funktionieren zuverlässiger. Auch beim Ausfall des Mikrofons bleiben andere Teilnehmer hörbar.
+- **Bedienung.** Server lassen sich sortieren und Plugin-Verknüpfungen pro Server anheften. Auf Mobilgeräten wurden Scrollen und Kanalwechsel korrigiert. Der Chat wechselt erst nach Bestätigung durch den Server. Verbindungsanzeigen verschieben die Oberfläche nicht mehr.
 
 ### [v0.3.6](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.6) · 2026-12-21
 

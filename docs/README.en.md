@@ -205,17 +205,22 @@ See [`CLOUDFLARE_TUNNEL_VOICE.md`](CLOUDFLARE_TUNNEL_VOICE.md) for the direct-UD
 
 ### Screen-share ICE candidates
 
-Screen-share media still prefers a direct browser-to-browser path; WebSpeak only relays negotiation signaling. By default it uses TeamSpeak's public STUN services to discover server-reflexive candidates; STUN does not carry media. If the deployment has an authorized external TURN service, set `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` before starting WebSpeak with a JSON array, for example:
+Browsers first try a direct WebRTC connection. By default it uses TeamSpeak's public STUN services to discover server-reflexive candidates; STUN does not carry media. If the deployment has an authorized external TURN service, set `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` before starting WebSpeak with a JSON array, for example:
 
 ```json
 [{"urls":"stun:turn.teamspeak.com:3478"},{"urls":"turns:turn.example.com:5349","username":"<username>","credential":"<credential>"}]
 ```
 
-With TURN configured, media may use that external TURN service but never the WebSpeak gateway; without it, only direct ICE paths and STUN are used.
+Configured TURN servers can relay media. Gateway SFU forwarding can be disabled independently.
 
-### Cross-platform P2P screen sharing
+### Cross-platform screen sharing
 
-Browser users and native TeamSpeak 6 clients can discover, start, and watch each other's screen shares. Screen media between browsers, and between a browser and a native client, is sent over a WebRTC/ICE peer-to-peer path whenever possible; WebSpeak handles session authorization, share state, and SDP/ICE signaling, but does not carry the screen media. The UI includes live status, viewer count, player volume, fullscreen, and exit controls. Share settings support up to 1080p and 60 FPS, with live WebRTC statistics for diagnosis.
+Browsers and native TeamSpeak 6 clients can share with each other. New profiles request 1080p at 60 FPS with motion priority and adaptive video bitrate. Select source size, 720p, 1080p, 1440p or 4K and choose automatic codec selection, H.264, VP8 or AV1. Native receivers prefer VP8. Shared audio defaults to a 128 kbps limit. Include audio in the browser picker. Check actual delivery in the player and performance panel.
+
+Two consecutive overloaded encoding windows of about two seconds each trigger at most one automatic reduction per share. The encoder drops from 60 to 30 FPS or reduces resolution at lower frame rates. The selected window and saved defaults stay unchanged.
+
+- **Viewer relay** is on by default. Direct viewers become eligible when video arrives. After two direct connections, additional viewers can receive a relay. Each relay uses the viewer’s upload to serve up to two others in the same channel. Relayed viewers do not forward again. The people button in the player shows the number served and switches relay off or on. The browser remembers this choice. If a relay leaves or turns it off, affected viewers try other available routes.
+- **Gateway fallback** is automatic when WebRTC is enabled and a media path is available. Ensure the WebRTC UDP range and public address or TURN path work. To disable automatic fallback, set `WEBSPEAK_SCREEN_SFU=0` and restart the gateway. When peer paths fail, the gateway can access the media and forwards one VP8 / Opus publication to up to eight subscribers. Budget for outbound traffic and a process limit of 24 SFU endpoints including publishers.
 
 ### Relay mode
 
@@ -353,6 +358,16 @@ In `/admin/plugins`, expand the plugin’s advanced settings and choose the opti
 ## Changelog
 
 <a id="latest-release-notes"></a>
+
+### [v0.3.7](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.7) · 2026-12-27
+
+**Automatic viewer relay for screen sharing**
+
+- **Viewer relay is on by default.** Once video arrives, direct viewers can automatically use their upload bandwidth to serve up to two other viewers in the same channel. The people button shows how many viewers you serve. Click to turn relay off. Your browser remembers the choice.
+- **Video quality.** New installations request 1080p at 60 FPS. Choose H.264, VP8 or AV1 and check the actual frame rate and route. Automatic quality adjustment can step down once under sustained encoder load without asking you to select the window again.
+- **Gateway fallback.** With a working WebRTC media path, the SFU automatically receives and forwards shared audio and video if direct and viewer routes fail. This uses server bandwidth. Set `WEBSPEAK_SCREEN_SFU=0` and restart the gateway to disable it.
+- **Voice and connectivity.** Switch transports in Voice Status. Microphone permission recovery, compatibility audio playback and Cloudflare Tunnel support have improved. Losing the input device no longer interrupts other speakers.
+- **Room controls.** Reorder servers and keep plugin shortcuts per server. Mobile channel scrolling and switching are fixed. Chat now follows confirmed channel changes, and connection notices no longer shift the layout.
 
 ### [v0.3.6](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.6) · 2026-12-21
 

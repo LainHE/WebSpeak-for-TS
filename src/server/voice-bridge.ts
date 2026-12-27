@@ -7,7 +7,8 @@ import { createAudioFlowStats, snapshotAudioStats, type AudioFlowStats } from ".
 export type { AudioFlowStats } from "./audio-stats.js";
 import type { ServerMessage } from "../shared/server-messages.js";
 import { parseWebRtcClientMessage } from "../shared/webrtc.js";
-import { resolveVoiceMediaAddresses } from "./webrtc-config.js";
+import { ScreenShareSfu } from "./screen-share-sfu.js";
+import { WEBRTC_UDP_PORT_RANGE, resolveVoiceMediaAddresses } from "./webrtc-config.js";
 import type { ServerEvent as SharedServerEvent } from "../shared/voice-models.js";
 import { WebSocketServer, WebSocket } from "ws";
 import type { IncomingMessage, Server } from "node:http";
@@ -250,7 +251,22 @@ export class VoiceBridge {
         this.logger.info({ entryId, messageType: message.type, readyState: entry?.ws.readyState ?? null }, "Dropped screen-share message because browser WebSocket is unavailable");
       }
       return false;
-    }, this.logger);
+    }, this.logger, (owner, audio, send, failed) => {
+      const config = this.getWebRtcOptions();
+      const publisher = this.entries.get(owner);
+      if (!publisher || !config?.enabled || !this.screenGatewayAvailable(publisher, config)) return;
+      return new ScreenShareSfu(owner, audio, async id => {
+        const entry = this.entries.get(id);
+        if (!entry) throw new Error("Screen participant disconnected");
+        const iceServers = config.iceServers?.length ? config.iceServers : entry.voiceIceServers;
+        const addresses = await resolveVoiceMediaAddresses(config.publicHost || entry.webrtcPublicHost, config.ipv6Enabled === true);
+        return {
+          iceServers, iceTransportPolicy: config.iceTransportPolicy ?? entry.voiceIceGatewayTransportPolicy,
+          icePortRange: [...(config.udpPortRange ?? WEBRTC_UDP_PORT_RANGE)] as [number, number],
+          iceAdditionalHostAddresses: addresses, iceUseIpv6: config.ipv6Enabled === true, iceUseTcp: false,
+        };
+      }, send, failed);
+    });
   }
 
   attach(server: Server): void {
@@ -546,6 +562,7 @@ export class VoiceBridge {
             audioJitterMaxMs: voiceIce?.jitterMaxMs ?? 300,
           } : {}),
           screenShareIceServers: this.getScreenShareIceServers(entry!.id, voiceIce),
+          screenShareGateway: this.screenGatewayAvailable(entry!, webRtc),
           accelerated: Boolean(entry!.acceleration),
           ...(entry!.pluginSession ? { pluginSession: entry!.pluginSession } : {}),
           ...(entry!.rememberIdentity ? { identity: tsClient.getIdentityString() } : {}),
@@ -1208,6 +1225,12 @@ export class VoiceBridge {
   private resolveConnection(url: URL): JoinTicketPayload | null {
     const token = url.searchParams.get("ticket");
     return token ? this.options.joinTickets.consume(token) : null;
+  }
+
+  private screenGatewayAvailable(entry: WebClientEntry, config?: WebRtcAudioOptions): boolean {
+    const flag = process.env.WEBSPEAK_SCREEN_SFU?.trim().toLowerCase();
+    return config?.enabled === true && (!flag || flag === "1" || flag === "true")
+      && Boolean(config.publicHost || entry.webrtcPublicHost || hasVoiceTurnServer(entry.voiceIceServers));
   }
 
   private getWebRtcOptions(): WebRtcAudioOptions | undefined {

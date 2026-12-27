@@ -276,7 +276,7 @@ const accelerationRelayId = defineModel<string>("accelerationRelayId", { require
 defineProps<{
   autofocusNickname?: boolean;
   accessMode: "fixed" | "open";
-  openTargetPrefillBlocked: boolean;
+  openTargetPrefillBlocked?: boolean;
   accelerationRelays: ReadonlyArray<{ id: string; name: string }>;
   quickServers: readonly QuickServer[];
   isFavorite: boolean;
