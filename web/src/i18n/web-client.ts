@@ -1,3 +1,4 @@
+import { preferenceStorage } from "../services/preference-storage.js";
 export type Language = "zh" | "en" | "de" | "ru" | "ja";
 
 export const webClientTranslations: Record<string, Record<string, string>> = {
@@ -253,6 +254,7 @@ export const webClientTranslations: Record<string, Record<string, string>> = {
     serverPasswordRetryPlaceholder: "请输入服务器密码",
     switchChannel: "切换频道",
     channelSwitchPending: "切换中…",
+    channelSwitchWaiting: "正在等待 TeamSpeak 确认频道切换，请稍候。",
     channelSwitchNotReady: "语音连接尚未就绪，请连接后再切换频道。",
     channelSwitchTimeout: "频道切换超时，请稍后重试。",
     channelSwitchFailed: "频道切换失败，请重试。",
@@ -827,6 +829,7 @@ export const webClientTranslations: Record<string, Record<string, string>> = {
     serverPasswordRetryPlaceholder: "Enter the server password",
     switchChannel: "Switch channel",
     channelSwitchPending: "Switching…",
+    channelSwitchWaiting: "Waiting for TeamSpeak to confirm the channel switch.",
     channelSwitchNotReady: "The voice connection is not ready. Connect before switching channels.",
     channelSwitchTimeout: "The channel switch timed out. Try again shortly.",
     channelSwitchFailed: "Could not switch channels. Try again.",
@@ -1394,6 +1397,7 @@ webClientTranslations.de = {
   serverPasswordRetryPlaceholder: "Serverpasswort eingeben",
   switchChannel: "Kanal wechseln",
   channelSwitchPending: "Wechsel läuft…",
+  channelSwitchWaiting: "Warte auf die Bestätigung des Kanalwechsels durch TeamSpeak.",
   channelSwitchNotReady: "Die Sprachverbindung ist noch nicht bereit. Stelle zuerst die Verbindung her.",
   channelSwitchTimeout: "Zeitüberschreitung beim Kanalwechsel. Versuche es später erneut.",
   channelSwitchFailed: "Kanalwechsel fehlgeschlagen. Versuche es erneut.",
@@ -1722,6 +1726,7 @@ webClientTranslations.ru = {
   stageVoice: "Голос",
   switchChannel: "Переключить канал",
   channelSwitchPending: "Переключение…",
+  channelSwitchWaiting: "Ожидаем подтверждения смены канала от TeamSpeak.",
   channelSwitchNotReady: "Голосовое соединение ещё не готово. Сначала подключитесь к серверу.",
   channelSwitchTimeout: "Время переключения канала истекло. Повторите попытку позже.",
   channelSwitchFailed: "Не удалось переключить канал. Повторите попытку.",
@@ -2066,6 +2071,7 @@ webClientTranslations.ja = {
   stageVoice: "音声",
   switchChannel: "チャンネルを切り替え",
   channelSwitchPending: "切り替え中…",
+  channelSwitchWaiting: "TeamSpeak によるチャンネル切り替えの確認を待っています。",
   channelSwitchNotReady: "音声接続の準備ができていません。接続してから切り替えてください。",
   channelSwitchTimeout: "チャンネルの切り替えがタイムアウトしました。再試行してください。",
   channelSwitchFailed: "チャンネルを切り替えられませんでした。再試行してください。",
@@ -2414,7 +2420,7 @@ Object.assign(webClientTranslations.ru, {"permissionDismissed": "Запрос з
 Object.assign(webClientTranslations.ja, {"permissionDismissed": "確認を閉じました", "microphoneUnavailable": "マイクを利用できません。他の人にあなたの声は聞こえません", "microphonePermissionTitle": "マイクの権限が必要です", "microphonePermissionBlockedTitle": "ブラウザーがマイクをブロックしています", "microphonePermissionSystemTitle": "システムがマイクをブロックしています", "microphonePermissionPolicyTitle": "このページではマイクを使用できません", "microphonePermissionDismissedHint": "マイクへのアクセスを再度リクエストして「許可」を選んでください。確認画面が表示されない場合は、下の手順に従ってサイト設定でマイクを許可してください。", "microphonePermissionBlockedHint": "ブラウザーがこのサイトのマイク使用をブロックしているため、サイトからは再度確認を表示できません。アドレスバー左のサイト設定でマイクを「許可」に変更してから、「マイクの権限を再取得」をクリックしてください。", "microphonePermissionSystemHint": "システムのプライバシー設定でブラウザーのマイク使用を許可してから、「マイクの権限を再取得」をクリックしてください。", "microphonePermissionPolicyHint": "このページの権限ポリシーではマイクにアクセスできません。正式なサイトから開くか、管理者にお問い合わせください。", "microphonePermissionRetry": "マイクの権限を再取得", "microphonePermissionRetrying": "権限をリクエスト中…", "microphonePermissionStepsToggle": "ブラウザーの設定手順を表示", "microphonePermissionStepsChromium": "Chrome / Edge：アドレスバー左のサイト設定アイコン（鍵またはスライダー）をクリック →「マイク」を「許可」に変更 → ページを再読み込みするか「マイクの権限を再取得」をクリック。", "microphonePermissionStepsFirefox": "Firefox：アドレスバー左の鍵アイコンをクリック →「マイク」を許可するか「一時的にブロック」を解除 →「マイクの権限を再取得」をクリック。", "microphonePermissionStepsSafari": "Safari：Safari メニュー →「設定…」→「Web サイト」→「マイク」→ このサイトを「許可」に変更 →「マイクの権限を再取得」をクリック。", "microphonePermissionStepsIos": "iOS / iPadOS：「設定」→「Safari」→「マイク」→「確認」または「許可」を選択し、このページに戻って「マイクの権限を再取得」をクリック。", "microphonePermissionStepsOther": "ブラウザーまたはシステムのプライバシー設定でこのサイトのマイク権限を「許可」に変更し、「マイクの権限を再取得」をクリックしてください。", "microphonePermissionRestored": "マイクの権限が復元されました。再び発言できます", "microphonePermissionRestoredMuted": "マイクの権限が復元されましたが、ミュートのままです", "microphonePermissionRetryHint": "マイクを利用できません。クリックして権限を再取得", "microphonePermissionStillBlocked": "マイクの権限を取得できません。表示された手順でブラウザーの設定を許可してください。"});
 
 export function getInitialLanguage(): Language {
-  const stored = localStorage.getItem("webspeak:language");
+  const stored = preferenceStorage.getItem("webspeak:language");
   if (stored === "zh" || stored === "en" || stored === "de" || stored === "ru" || stored === "ja") return stored;
   if (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("zh")) return "zh";
   if (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("de")) return "de";

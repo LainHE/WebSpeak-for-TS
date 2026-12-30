@@ -3,9 +3,9 @@ import { before, after, beforeEach, afterEach, test } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
-import { createServer } from "vite";
+import { createServer, resolveConfig } from "vite";
 import { computed, effectScope, nextTick, ref } from "vue";
-import { encodeVoiceBatch } from "../../src/shared/voice-audio.ts";
+import { encodeVoiceBatch, encodeVoiceV5Frame } from "../../src/shared/voice-audio.ts";
 import { channelSoundUrl, channelSoundUrlFor, CHANNEL_SOUND_URLS, loadChannelSoundManifest } from "../src/voice/notification-sounds.ts";
 import { existsSync } from "node:fs";
 
@@ -2003,6 +2003,25 @@ test("a stale or mismatched channel confirmation cannot commit a switch or clear
   assert.equal(voice.state.channelSwitchedChannelId, "2");
 });
 
+test("a 9,942 ms channel switch still accepts its reply and other commands keep the 8 s deadline", async t => {
+  const socket = await connect();
+  socket.receive({ type: "connected", tsClientId: 1, members: [] });
+  const timers = controlRequestTimers(t);
+  const switching = voice.switchChannel("2");
+  const { requestId } = socket.messages.at(-1);
+  const move = assert.rejects(voice.moveClient(3, "1"), /操作超时/);
+  assert.deepEqual(timers.scheduled.map(timer => timer.delay), [15_000, 8_000]);
+  for (const timer of timers.scheduled) if (timer.delay <= 9_942) timers.fire(timer);
+  await move;
+  socket.receive({ type: "channelSwitched", requestId, channelId: "2" });
+  await switching;
+  assert.equal(voice.state.channelSwitchedChannelId, "2");
+  const timeout = assert.rejects(voice.switchChannel("3"), { code: "CHANNEL_SWITCH_TIMEOUT" });
+  timers.fire(timers.scheduled.at(-1));
+  await timeout;
+  assert.equal(timers.active.size, 0);
+});
+
 test("channel switches wait for their matching gateway acknowledgement and return correlated failures", async t => {
   const socket = await connect();
   await assert.rejects(voice.switchChannel("2"), { code: "SESSION_NOT_READY" });
@@ -3778,6 +3797,53 @@ test("v4 compat audio socket opens from a ticket, backs off on 4009 and closes w
   assert.equal(TestSocket.instances.at(-1).url, "wss://gateway.example/ws/compat-audio?ticket=restored");
 });
 
+test("v5 negotiation plays sequenced audio and restores its dedicated socket after WebRTC", async () => {
+  const socket = await connect();
+  socket.receive({
+    type: "connected", tsClientId: 1, voiceProfile: "adaptive", webrtcAvailable: true,
+    audioDownlinkVersions: [2, 3, 4], audioMaxDownlinkVersion: 5,
+    audioUplinkCodecs: ["pcm"], audioJitterMaxMs: 300,
+  });
+  await nextTurn();
+  const caps = socket.messages.find(message => message?.type === "audioCaps");
+  assert.deepEqual(caps?.payload, { downlinkVersion: 5, maxFrameMs: 20, codecs: ["pcm"] });
+  const config = downlinkVersion => ({ type: "audioConfig", downlinkVersion, frameMs: 20, uplinkCodecs: ["pcm"], jitterMaxMs: 300 });
+  socket.receive(config(5));
+  assert.equal(socket.messages.filter(message => message.type === "compatDownlinkTicket").length, 1);
+  socket.receive({ type: "compatDownlinkTicket", ticket: "v5", expiresAt: Date.now() + 30_000 });
+  const compat = TestSocket.instances.at(-1);
+  assert.match(compat.url, /\/ws\/compat-audio\?ticket=v5$/);
+  compat.onopen?.();
+
+  const decodersBefore = AudioDecoderStub.instances.length;
+  const opus = new Uint8Array([0x08, 1, 2]);
+  compat.onmessage({ data: encodeVoiceV5Frame(4, 7, 254, 1_000, opus) });
+  const decoder = AudioDecoderStub.instances.at(-1);
+  assert.equal(AudioDecoderStub.instances.length, decodersBefore + 1);
+  assert.deepEqual(decoder.lastChunk.data, opus);
+  compat.onmessage({ data: encodeVoiceV5Frame(4, 1, 0, 1_000, opus) });
+  compat.onmessage({ data: Uint8Array.from([0xf4, 4, 0, 8, 0, 0, 0, 0, 0]) });
+  assert.equal(AudioDecoderStub.instances.length, decodersBefore + 1);
+  const sample = await audioSample(socket);
+  assert.equal(sample.fallbackPlayback.framesReceived, 1);
+  assert.equal(sample.fallbackPlayback.framesDropped, 1);
+
+  socket.receive({ type: "webrtcAnswer", payload: { sdp: { type: "answer", sdp: "compat-v5-answer" } } });
+  await nextTurn();
+  assert.equal(compat.readyState, TestSocket.CLOSED);
+  voice.voiceTransport.setPreference("websocket");
+  assert.equal(socket.messages.filter(message => message.type === "compatDownlinkTicket").length, 2);
+  socket.receive({ type: "compatDownlinkTicket", ticket: "v5-restored", expiresAt: Date.now() + 30_000 });
+  const restored = TestSocket.instances.at(-1);
+  assert.match(restored.url, /ticket=v5-restored$/);
+  socket.receive(config(4));
+  assert.equal(restored.readyState, TestSocket.OPEN, "v4 reuses the dedicated v5 socket");
+  socket.receive(config(5));
+  assert.equal(restored.readyState, TestSocket.OPEN, "v5 reuses the dedicated v4 socket");
+  socket.receive(config(3));
+  assert.equal(restored.readyState, TestSocket.CLOSED, "v3 returns to the control socket");
+});
+
 for (const renegotiate of [false, true]) {
   const mode = renegotiate ? "during a new negotiation" : "after switching to WebSocket";
   test(`a late WEBRTC_ACTIVE close restores the v4 downlink ${mode}`, async t => {
@@ -5126,4 +5192,89 @@ test("a v4 ticket response cancels the timeout, rejects duplicates and respects 
   socket.receive({ ...config, downlinkVersion: 3 });
   assert.equal(compat.readyState, TestSocket.CLOSED);
   assert.equal(browserTimers.size, count);
+});
+
+async function splitGateway(t) {
+  const gateway = "https://api.example.com:9443";
+  const split = await createServer({
+    configFile: false, root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] }, appType: "custom",
+  });
+  t.after(() => split.close());
+  split.config.env.VITE_WEBSPEAK_GATEWAY_ORIGIN = gateway;
+  return { gateway, split };
+}
+
+test("a split web build routes tickets and sockets to the gateway and leaves bundled assets local", async t => {
+  const { split, gateway } = await splitGateway(t);
+  const { gatewayUrl, gatewayCredentials } = await split.ssrLoadModule("/src/services/gateway.ts");
+  assert.equal(gatewayCredentials, "include");
+  assert.equal(gatewayUrl("/api/skins/a/package"), gateway + "/api/skins/a/package");
+  assert.equal(gatewayUrl("/sounds/default.wav"), "/sounds/default.wav");
+  const { createVoiceConnection } = await split.ssrLoadModule("/src/voice/connection.ts");
+  const connection = createVoiceConnection({ onSocket() {}, onFailure: assert.fail });
+  t.after(() => connection.stop());
+  for (const voiceEndpoint of [undefined, "https://relay.example.com"]) {
+    let requested;
+    globalThis.fetch = async url => {
+      requested = url;
+      return { ok: true, json: async () => ({ ticket: "test-ticket", voiceEndpoint }) };
+    };
+    connection.start("{}", Promise.resolve());
+    await nextTurn();
+    assert.equal(requested, gateway + "/api/join-ticket");
+    const host = new URL(voiceEndpoint ?? gateway).host;
+    assert.equal(TestSocket.instances.at(-1)?.url, `wss://${host}/ws/voice?ticket=test-ticket`);
+  }
+});
+
+test("split frontend reuses its visitor number, including when no third-party cookies are available", async t => {
+  const { split, gateway } = await splitGateway(t);
+  const { fetchPublicConfig } = await split.ssrLoadModule("/src/services/public-config.ts");
+  let count = 0;
+  let sameSite = false;
+  globalThis.fetch = async (url, options) => {
+    assert.equal(options.credentials, "include");
+    assert.equal(new URL(url).origin, gateway);
+    const fresh = new URL(url).search === "?visitor=new";
+    const config = sameSite ? { visitorNumber: 13 } : {
+      visitorStorage: "frontend", visitorNumber: fresh ? ++count : undefined, visitorTotal: count,
+    };
+    return { ok: true, json: async () => config };
+  };
+  assert.equal((await fetchPublicConfig()).visitorNumber, 1);
+  assert.equal((await fetchPublicConfig()).visitorNumber, 1);
+  sameSite = true;
+  assert.equal((await fetchPublicConfig()).visitorNumber, 13);
+  sameSite = false;
+  replaceGlobal("localStorage", { getItem: () => null, setItem() { throw Error("denied"); } });
+  assert.equal((await fetchPublicConfig()).visitorNumber, undefined);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, get() { throw new DOMException("denied", "SecurityError"); } });
+  const { preferenceStorage } = await split.ssrLoadModule("/src/services/preference-storage.ts");
+  assert.equal(preferenceStorage.getItem("webspeak:language"), null);
+  preferenceStorage.setItem("webspeak:language", "en");
+  assert.equal((await fetchPublicConfig()).visitorNumber, undefined);
+  assert.equal(count, 1);
+});
+
+test("Android bundles ignore split deployment settings while Pages still requires an HTTPS gateway", async t => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const manifest = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  assert.match(manifest.scripts["android:prepare"], /--mode android/);
+  const original = { ...process.env };
+  t.after(() => {
+    for (const key of ["CF_PAGES", "VITE_WEBSPEAK_GATEWAY_ORIGIN"]) {
+      if (original[key] === undefined) delete process.env[key];
+      else process.env[key] = original[key];
+    }
+  });
+  process.env.CF_PAGES = "1";
+  process.env.VITE_WEBSPEAK_GATEWAY_ORIGIN = "https://api.example.com";
+  const android = await resolveConfig({ root, mode: "android" }, "build");
+  assert.equal(android.env.VITE_WEBSPEAK_GATEWAY_ORIGIN, undefined);
+  const pages = await resolveConfig({ root, mode: "production" }, "build");
+  assert.equal(pages.env.VITE_WEBSPEAK_GATEWAY_ORIGIN, "https://api.example.com");
+  process.env.VITE_WEBSPEAK_GATEWAY_ORIGIN = "";
+  await assert.rejects(resolveConfig({ root, mode: "production" }, "build"), /HTTPS gateway/);
 });
