@@ -32,11 +32,19 @@ v3 保留安全的标准元素和属性白名单；组件可通过完整页面 s
 
 ## 使用与发布
 
-管理员在 `/admin/skins` 查看随 WebSpeak 提供的内置皮肤（默认日间、默认夜间、ILLUSIA 风、KAAK 和 Classic），并可导入、替换、启用/停用或删除实例自定义皮肤；还可指定访客首次访问时使用的默认皮肤。这些随包内置皮肤均为受保护内置项，不可替换、停用或移除。访客手动选择的皮肤保存在该浏览器，后续实例默认值变更不会覆盖该明确选择；仅自动套用过旧默认值的浏览器会采用最新实例默认值。皮肤包会缓存在浏览器本地；页面启动时会查询实例目录，目录可用且版本更新时拉取新包。若网络不可用，已缓存的版本仍可使用。
+从 0.3.8 起，未指定实例默认皮肤时使用**日间模式Pro**。已保存的个人选择优先，其次是管理员指定的默认皮肤。可随时从皮肤选择器切回原日间或夜间模式。
 
-选择器提供默认日间、默认夜间、内置 ILLUSIA 风和已启用的实例皮肤；没有“跟随系统”选项。停用的实例皮肤不向访客展示，也不能从服务端下载；若它是当前默认皮肤，系统会安全回退到默认日间。管理员设置的默认值只影响未手动选择皮肤的访客。自定义皮肤是独立的外观选择，不继承之前的日间或夜间模式；皮肤未覆盖的部件回退到浅色基础外观，避免一套组件混入另一套模式。自定义皮肤可自行声明 `color-scheme` 并定义深色外观；切换为日间或夜间时，会停用当前自定义包。文档级 `data-theme` 仍由 WebSpeak 保留给管理后台使用。
+指定深色主题时请同时设置 `theme.json` 中的 `field`、`surface`、`surfaceRaised`、`border` 和文本颜色。宿主将 `field` 同步到旧控件的 `--surface-2` 和 `--ws-surface-2`。在真实房间核对语音状态的指标与事件、麦克风开关和自动增益，避免新旧控件出现亮暗断层。
+
+管理员在 `/admin/skins` 查看随 WebSpeak 提供的内置皮肤（日间模式、夜间模式、ILLUSIA 风、KAAK、Classic、日间模式Pro 和 夜间模式Pro），并可导入、替换、启用/停用或删除实例自定义皮肤；还可指定访客首次访问时使用的默认皮肤。这些随包内置皮肤均为受保护内置项，不可替换、停用或移除。访客手动选择的皮肤保存在该浏览器，后续实例默认值变更不会覆盖该明确选择；仅自动套用过旧默认值的浏览器会采用最新实例默认值。皮肤包会缓存在浏览器本地；页面启动时会查询实例目录，目录可用且版本更新时拉取新包。若网络不可用，已缓存的版本仍可使用。
+
+选择器提供日间模式、夜间模式、内置 ILLUSIA 风和已启用的实例皮肤；没有“跟随系统”选项。停用的实例皮肤不向访客展示，也不能从服务端下载；若它是当前默认皮肤，系统会安全回退到默认日间。管理员设置的默认值只影响未手动选择皮肤的访客。自定义皮肤是独立的外观选择，不继承之前的日间或夜间模式；皮肤未覆盖的部件回退到浅色基础外观，避免一套组件混入另一套模式。自定义皮肤可自行声明 `color-scheme` 并定义深色外观；切换为日间或夜间时，会停用当前自定义包。文档级 `data-theme` 仍由 WebSpeak 保留给管理后台使用。
 
 ### GitHub 皮肤商店分发
+
+从 0.3.8 起，未指定实例默认皮肤时使用**日间模式Pro**。已保存的个人选择优先，其次是管理员指定的默认皮肤。可随时从皮肤选择器切回原日间或夜间模式。
+
+指定深色主题时请同时设置 `theme.json` 中的 `field`、`surface`、`surfaceRaised`、`border` 和文本颜色。宿主将 `field` 同步到旧控件的 `--surface-2` 和 `--ws-surface-2`。在真实房间核对语音状态的指标与事件、麦克风开关和自动增益，避免新旧控件出现亮暗断层。
 
 管理员在 `/admin/skins` 的“皮肤商店”页安装仓库分发的皮肤；“实例皮肤”页负责导入、启停、删除和设置默认值。安装和更新不改变默认皮肤，更新保留原启停状态。商店网络故障不会影响已安装皮肤。访客仍需自行批准皮肤组件权限，管理员安装不能替访客授权。
 
@@ -132,7 +140,7 @@ plugins/<plugin-id>/assets/   # v4 插件专属的本地图片或字体素材
 | 字段 | 规则 |
 | --- | --- |
 | `schemaVersion` | 当前必须为数字 `1`。 |
-| `id` | 必需，最多 80 个字符；只允许小写字母、数字、点和连字符；不能以 `builtin.` 开头，也不能使用受保护 ID `builtin.light`、`builtin.dark`、`community.illusia-voice`、`community.kaak-voice` 或 `community.ts3-classic-console`。发布后不要更改。 |
+| `id` | 必需，最多 80 个字符；只允许小写字母、数字、点和连字符；不能以 `builtin.` 开头，也不能使用受保护 ID `builtin.light`、`builtin.dark`、`community.illusia-voice`、`community.kaak-voice`、`community.ts3-classic-console`、`official.modern-light` 或 `official.modern-dark`。发布后不要更改。 |
 | `name`、`author`、`license` | 必需，各最多 80 个字符。资源授权由作者负责确认。 |
 | `version`、`minAppVersion` | 必需，使用语义化版本号，例如 `1.2.0`。 |
 | `entry` | 必需，包内 CSS 文件路径，最多 120 个字符。 |
@@ -329,6 +337,28 @@ v4 在 open-skin 包中增加必需的 `plugins` 路径，并允许沿用可选 
 
 widget 的可选 `mount` 只接受这些公开锚点：`home.header.after`、`home.content.before`、`home.content.after`、`home.footer.before`、`voice.server-rail.before`、`voice.server-rail.after`、`voice.header.before`、`voice.header.after`、`voice.activity.before`、`voice.activity.after`、`voice.chat.before`、`voice.chat.after`、`voice.diagnostics.before`、`voice.diagnostics.after`、`voice.channel-panel.before`、`voice.channel-panel.after`、`voice.audio-dock.before`、`voice.audio-dock.after`、`voice.mobile-nav.before`、`voice.mobile-nav.after` 和 `voice.workspace.overlay`。它们提供初始语义位置；作者仍可用插件 CSS 和本地布局编辑器自由调整位置、尺寸、显隐、安全外观及同级顺序。surface 替换内置页面时，如果声明的槽位不存在，插件会回退到页面级宿主，避免 UI 丢失。专用的插件挂载管理界面仍未实现。布局权限只覆盖当前皮肤中实际渲染的插件节点，不能越过自身节点调整其他插件或宿主恢复控件。生产 v4 宿主已按 descriptor 管理当前页 widget/surface、授权、输出、事件循环、样式和清理。
 
+### 可选分栏工作区与紧凑连接表单 / Split workspace and compact join form
+
+[日间模式Pro 和 夜间模式Pro 的源码](./examples/modern/README.md) 演示如何复用宿主交互并独立打包外观。原日间、夜间和已有皮肤继续使用自己的布局。在包含这些字段的 WebSpeak 版本中，schemaVersion 3 或 4 的开放皮肤可在 `manifest.json` 中声明以下策略。
+
+```json
+{
+  "workspace": {
+    "apiVersion": 1,
+    "stage": "tabs",
+    "layout": "split",
+    "joinForm": "compact"
+  }
+}
+```
+
+- `layout: "split"` 要求 `stage: "tabs"`。桌面端左侧是频道树，中间是聊天或当前窗口，右侧是可收起的语音面板。可拖动分隔线，或聚焦后按方向键调整宽度。双击语音标题可交换聊天和语音的位置。分栏宽度单独保存。自定义语音 surface 生效时由作者负责布局。
+- `joinForm: "compact"` 可单独配合 `apiVersion: 1` 使用。紧凑表单保留 `home.field` 和宿主身份、密码、收藏及连接逻辑。折叠的选项不会收到键盘焦点。仅需要分栏时可省略此字段。
+- 分栏与标准内置工作区共用原生头像渲染。无头像或加载失败时，首字母底色按昵称与皮肤表面色混合，个人头像使用固定的首个色值。
+- 宿主在根节点标记 `data-ws-layout="split"` 和 `data-ws-form="compact"`。宽度不超过 740px 时，分栏改用移动导航。可通过 `voice.mobile-server-trigger`、`voice.mobile-server-sheet`、`voice.mobile-server-sheet-backdrop` 分别设置服务器入口、面板和遮罩的外观。
+- 视觉规则、颜色与素材保存在包内。宿主控制插件授权、布局状态和音视频会话。保持共享错误、音频缺失和降档提示可见，切回其他皮肤时检查菜单、窗口、默认表单与原有面板宽度。
+- 早期导入器会拒绝未知策略字段。请用目标版本导入并测试，发行时把 `minAppVersion` 设为实际支持这些字段的最低发行版本。开发版可能与旧版共用版本号。
+
 ### 中央舞台与窗口标签 / Voice stage
 
 开放皮肤（schemaVersion 3 或 4）可以复用 WebSpeak 的语音、屏幕共享、本地共享预览和功能插件窗口管理。旧皮肤不声明新能力时，保留原有布局和浮窗。此能力需要包含本次舞台 API 的 WebSpeak 版本。
@@ -372,7 +402,7 @@ widget 的可选 `mount` 只接受这些公开锚点：`home.header.after`、`ho
 | `voice.stage-close` | 位于插件标签内的宿主关闭按钮（包括未选中的插件标签） |
 | `voice.stage` | 整个内容舞台 |
 | `voice.stage-panel` | 单个面板，`data-ws-stage` 为 voice、preview、screen 或 plugin |
-| `host.plugins.stage` | 插件预留的内容区域，由宿主对齐 iframe |
+| `host.plugins.stage` | 插件预留的内容区域，由宿主对齐 iframe。工作区 v1 的停靠窗口跟随此区域的 CSS `border-radius`，默认直角。旧客户端只同步位置和尺寸。浮窗不受影响。 |
 | `[data-ws-part="host.plugins.overlay"][data-ws-state="docked"]` | 嵌入式插件内容宿主，仍遵循宿主外壳样式约束 |
 
 标签按钮仍是标签列表的直接子元素，关闭按钮是独立的相邻按钮。如果自定义标签间距或关闭按钮大小，可在 `voice.stage-tabs` 上设置 `--stage-tab-gap` 和 `--stage-close-size` 以保持关闭按钮与标签对齐。
@@ -1022,6 +1052,6 @@ CSS 被限定在 `.ws-skin-root` 内，管理员页面不会继承皮肤。删�
 
 用户首次访问公开页面时，由宿主统一询问是否允许当前实例的第三方皮肤和功能插件使用已公开的频道/成员/聊天等上下文；不包含连接凭据。不再逐个皮肤弹窗确认。选择按浏览器源（协议、域名、端口）保存，旧版本的逐包授权记录不会自动替代这次选择。管理员对应用的审核与信任仍单独保留。
 
-未作选择或拒绝时，仅可使用固定四款官方皮肤：`builtin.light`、`builtin.dark`、`community.illusia-voice`、`community.ts3-classic-console`；KAAK 即使随包分发也不在免授权名单中，其他第三方皮肤及功能插件入口隐藏。缓存、直接激活、进行中的加载也必须经过同一授权检查，不能仅过滤菜单。皮肤菜单末尾的“授权”可以随时修改选择。撤回时立即停止第三方皮肤组件/worker，并关闭与撤销当前功能应用会话；当前皮肤已不在免授权名单中时退回内置皮肤，Classic 等官方皮肤保持不动。服务端由管理员启用的后台应用不因此停机。
+未作选择或拒绝时，可用的六款官方皮肤为 `builtin.light`、`builtin.dark`、`community.illusia-voice`、`community.ts3-classic-console`、`official.modern-light` 和 `official.modern-dark`。KAAK 即使随包分发也不在免授权名单中，其他第三方皮肤及功能插件入口隐藏。缓存、直接激活、进行中的加载也必须经过同一授权检查，不能仅过滤菜单。皮肤菜单末尾的“授权”可以随时修改选择。撤回时立即停止第三方皮肤组件/worker，并关闭与撤销当前功能应用会话；当前皮肤已不在免授权名单中时退回内置皮肤，Classic 等官方皮肤保持不动。服务端由管理员启用的后台应用不因此停机。
 
 清单权限、数据投影、宿主动作校验和 Wasm 文件摘要校验继续保留，统一授权不是扩大皮肤 API 的理由。作者不应再自行增加重复授权弹窗。原文中的逐包授权记录与 SHA-256 绑定描述指内部校验记录，其创建必须在实例授权允许之后（或固定官方皮肤之内）。

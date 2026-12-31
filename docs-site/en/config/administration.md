@@ -1,6 +1,6 @@
-# Administration & TS Management
+# Admin console and TeamSpeak settings
 
-WebSpeak consolidates everyday operations under the `/admin` web console. Saved settings are stored in SQLite (`webspeak.db`), and secrets are encrypted with `master.key`.
+Sign in to `/admin` to configure the gateway, manage visitor access and inspect active sessions. Before moving the instance, back up the entire data directory, including `webspeak.db` and `master.key`.
 
 ## Console Routes
 
@@ -8,8 +8,8 @@ WebSpeak consolidates everyday operations under the `/admin` web console. Saved 
 | --- | --- |
 | `/admin` | Overview, servers and access policy, WebRTC / network / voice and relay settings, invitations, active sessions, logs, diagnostics, backups and release checks |
 | `/admin/sounds` | Channel sound management (Chinese / English built-in presets or custom join, leave and disconnect audio) |
-| `/admin/skins` | Built-in and instance skins, default skin selection and GitHub skin store |
-| `/admin/plugins` | Functional plugin installation, code review, trust/enable toggle, public/private configuration, pinned shortcuts and application runtime origin |
+| [`/admin/skins`](/en/extensions/skins#manage) | Built-in and instance skins, default skin selection and GitHub skin store |
+| [`/admin/plugins`](/en/extensions/plugins#setup) | Functional plugin installation, code review, trust/enable toggle, public/private configuration, pinned shortcuts and application runtime origin |
 | `/admin/ts-admin` | Optional TeamSpeak administration connection (fixed-server mode only) |
 
 ## Access Modes & Target Resolution
@@ -63,6 +63,14 @@ Once connected, inspect and manage server settings, channels (create/rename/dele
 - Bans are created by member **UID**—WebSpeak never bans the shared gateway IP.
 - Credentials are encrypted on the server and never returned to the browser.
 
+### TeamSpeak client anti-flood {#client-antiflood}
+
+The first sign-in explains the shared gateway IP. Acknowledging the notice dismisses it in this browser. Opening the console changes nothing on TeamSpeak.
+
+1. In fixed-target mode, open `/admin/ts-admin`. Connect a Query account with anti-flood write permission and select **TeamSpeak client anti-flood** in the overview.
+2. Record the current values. Tick reduction drains points, the command threshold limits client actions and the IP threshold limits new connections. Keep protection enabled on public servers. Raise the IP threshold gradually only if normal joins or reconnects fail.
+3. Confirmation writes only changed values for the entire virtual server. Incomplete data disables editing. Refresh if another administrator changed the settings. ServerQuery rate limits and allowlists stay unchanged.
+
 ## Environment Variables Reference
 
 Console settings stored in SQLite take precedence over environment variables for most options. Common startup variables include:
@@ -80,7 +88,7 @@ Console settings stored in SQLite take precedence over environment variables for
 | `WEBSPEAK_VOICE_ICE_TRANSPORT_POLICY` | `all` (direct UDP first) or `relay` (troubleshooting only) | `all` |
 | `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` | JSON array of external ICE/TURN servers for screen sharing | TeamSpeak STUN |
 | `WEBSPEAK_SCREEN_SFU` | Set to `0` and restart to disable automatic gateway SFU fallback | Enabled with WebRTC |
-| `WEBSPEAK_PLUGIN_PORT` / `HOST` | Functional plugin runtime listen port and host | `3042` / `0.0.0.0` |
+| `WEBSPEAK_PLUGIN_PORT` / `WEBSPEAK_PLUGIN_HOST` | Functional plugin runtime listen port and host | `3042` / `0.0.0.0` |
 | `WEBSPEAK_PLUGIN_PUBLIC_ORIGIN` | Initial separate HTTPS origin for plugins | Empty |
 | `WEBSPEAK_MODE` | Set to `relay` to launch a distributed relay node | Gateway mode |
 

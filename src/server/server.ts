@@ -1,9 +1,11 @@
+import { DEFAULT_SKIN_ID } from "../shared/skin-catalog.js";
 import express from "express";
 import { acceptsOrigin, frontendCors, needsFirstPartyContext } from "./frontend-origin.js";
 import { deploymentOrigin } from "../shared/deployment-origin.js";
 import { createServer as createHttpsServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { VoiceBridge, createTrustedProxies, resolveClientIp, type VoiceBridgeOptions } from "./voice-bridge.js";
 import type { Logger } from "../logger.js";
@@ -154,7 +156,7 @@ export function createWebServer(options: WebServerOptions): WebServer {
     response.setHeader("Cache-Control", "no-cache");
     response.json({
       skins: await options.skinRegistry?.list() ?? [],
-      defaultSkinId: await options.skinRegistry?.getDefaultSkinId() ?? "builtin.light",
+      defaultSkinId: await options.skinRegistry?.getDefaultSkinId() ?? DEFAULT_SKIN_ID,
     });
   });
 
@@ -378,6 +380,21 @@ export function createWebServer(options: WebServerOptions): WebServer {
 
   // Serve static frontend
   if (options.staticDir) {
+    // Give public HTML a paint hint before the asynchronous catalog arrives.
+    // No theme content or client preferences are served by this route.
+    const registry = options.skinRegistry;
+    if (registry) {
+      const index = path.join(options.staticDir, "index.html");
+      app.get(["/", "/join", "/demo"], async (_req, res, next) => {
+        try {
+          const [html, id] = await Promise.all([readFile(index, "utf8"), registry.getDefaultSkinId()]);
+          if (!/^[a-z0-9.-]{1,128}$/.test(id)) return next();
+          res.set("Cache-Control", "no-cache").type("html").send(html.replace(
+            'name="webspeak-default-skin" content=""', `name="webspeak-default-skin" content="${id}"`,
+          ));
+        } catch { next(); }
+      });
+    }
     app.use(express.static(options.staticDir));
     app.get(/^(?!\/api|\/ws)/, (_req, res) => {
       res.sendFile(path.join(options.staticDir!, "index.html"));

@@ -22,6 +22,43 @@ const manifest = {
   entry: "skin.css",
 };
 
+test("Modern archives match their sources and use portable workspace capabilities", async () => {
+  const policy = { apiVersion: 1, stage: "tabs", layout: "split", joinForm: "compact" };
+  const source = async (name: string) =>
+    (await readFile(new URL("../../../docs/examples/modern/" + name, import.meta.url), "utf8")).replaceAll("\r\n", "\n");
+  for (const mode of ["light", "dark"]) {
+    const name = "modern-" + mode + ".wskin";
+    const bytes = await readFile(new URL("../../public/skins/" + name, import.meta.url));
+    const skin = await importSkinPack(new File([new Uint8Array(bytes)], name));
+    const entry = BUILTIN_SKIN_CATALOG.find(item => item.id === "official.modern-" + mode);
+    assert.ok(entry?.builtIn);
+    assert.equal(skin.id, entry.id);
+    assert.equal(skin.version, entry.version);
+    assert.deepEqual(skin.workspace, policy);
+    const files = unzipSync(bytes);
+    const decode = (key: string) => new TextDecoder().decode(files[key]);
+    assert.equal(decode("skin.css"), await source("skin.css") + "\n" + await source(mode + ".css"));
+    assert.equal(decode("theme.json"), await source(mode + ".json"));
+
+    const metadata = JSON.parse(decode("manifest.json"));
+    const repackage = (workspace: unknown) => {
+      const manifest = { ...metadata, id: "sample.independent", workspace };
+      const archive = zipSync({ ...files, "manifest.json": strToU8(JSON.stringify(manifest)) });
+      return importSkinPack(new File([new Uint8Array(archive)], "independent.wskin"));
+    };
+    const copy = await repackage(policy);
+    assert.deepEqual(copy.workspace, policy);
+    assert.match(copy.css, /data-ws-skin="sample\.independent"/);
+    assert.doesNotMatch(copy.css, /official\.modern/);
+    const compact = { apiVersion: 1, joinForm: "compact" };
+    assert.deepEqual((await repackage(compact)).workspace, compact);
+    for (const invalid of [{ ...compact, layout: "split" }, { ...policy, layout: "other" },
+      { ...policy, joinForm: true }, { ...policy, trusted: true }]) {
+      await assert.rejects(repackage(invalid), { code: "SKIN_MANIFEST_INVALID" });
+    }
+  }
+});
+
 test("skin CSS is scoped, local artwork and fonts work, and global names are isolated", async () => {
   const skin = await importSkinPack(makeSkin(`
     @font-face { font-family: "Wave Font"; src: url("assets/wave.woff2") format("woff2"); }
@@ -513,9 +550,11 @@ test("the distributable KAAK package provides full home and voice surfaces", asy
   const file = new File([archive], "kaak-voice.wskin", { type: "application/octet-stream" });
   const skin = await importSkinPack(file);
   assert.equal(skin.id, "community.kaak-voice");
-  assert.equal(skin.version, "3.1.134");
+  assert.equal(skin.version, "3.1.135");
   assert.equal(skin.workspace, undefined);
-  assert.equal(skin.minAppVersion, "0.3.2");
+  assert.equal(skin.minAppVersion, "0.3.8");
+  assert.equal(skin.themeData?.color?.field, "#292a30");
+  assert.ok(skin.css.includes("--surface-2: #292a30;"));
   assert.equal(BUILTIN_SKIN_CATALOG.find((entry) => entry.id === skin.id)?.version, skin.version);
   assert.equal(skin.schemaVersion, 3);
   const baseMessages = skin.contentData?.locales["zh-CN"]?.messages ?? {};

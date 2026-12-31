@@ -19,15 +19,15 @@ home:
     - text: WebSpeak を設置
       link: /ja/guide/getting-started
   previews:
-    - text: 音声ルーム
+    - text: 昼モード Pro
       src: /screenshots/webspeak-ja.png
-      alt: WebSpeak · 音声ルーム
+      alt: WebSpeak · 昼モード Pro
     - text: 音声設定
       src: /screenshots/webspeak-ja-audio.png
       alt: WebSpeak · 音声設定
-    - text: 夜間モード
-      src: /screenshots/skin-night.png
-      alt: WebSpeak · 夜間モード
+    - text: 夜モード Pro
+      src: /screenshots/webspeak-ja-night.png
+      alt: WebSpeak · 夜モード Pro
     - text: Discord Voice
       src: /screenshots/skin-discord.png
       alt: WebSpeak · Discord Voice
@@ -40,6 +40,8 @@ home:
           link: /ja/config/audio-and-calls
         - text: 音声付きで画面を共有
           link: /ja/config/screen-sharing
+        - text: スキンとアプリ
+          link: /ja/extensions/skins
         - text: 接続と音声のトラブル対処
           link: /ja/faq/
     - title: サーバーを運用する

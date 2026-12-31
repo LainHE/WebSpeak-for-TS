@@ -1,6 +1,33 @@
 # 更新日志
 
-以下汇总 WebSpeak 各正式版本的核心特性与升级提醒，完整构建包与校验和文件请前往 [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases) 获取。
+## 尚未发布 {#unreleased}
+
+以下改动已进入 [主分支](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/tree/master)，不包含在 0.3.9 正式版中。已发布的安装包和校验文件见 [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases)。
+
+- [两款 Pro 皮肤](/extensions/skins)更新到 1.0.3，排在选择器最上方。保留原皮肤 ID、个人选择和实例默认值。
+- Pro 频道树中，自己和其他成员的状态图标在桌面和手机上保持对齐。侧栏过窄时，图标移到昵称下方，避免挤掉名字。 ([#98](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/pull/98))
+- 构建时直接从 `.wskin` 生成[按需加载文件](/reference/skin-development#startup)。修复刷新时先闪现基础配色的问题。
+- 修正皮肤和语言菜单、成员标识、发言指示器及插件窗口的圆角。调整英文和德文首页的字号与间距。
+- 右栏收起时，可从顶栏进入[应用库](/extensions/skins#apps)。语音状态面板暂时挡住按钮时，不再弹出重复入口。
+
+## [v0.3.9](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.9) · 2026-12-31
+
+**修复默认勾选「记住此设备的 TeamSpeak 身份」时，刷新后 UID 可能变化的问题**
+
+- 即使从未切换过记住身份选项，重新打开同一站点时也会复用已保存的身份，包括手动导入的身份。明确关闭该选项后，仍使用临时身份。
+- **升级提示**　如果原身份仍在当前浏览器中，升级后会自动恢复。升级前请勿清除站点数据或取消勾选。如果原身份已被覆盖，需要重新导入之前导出的身份备份。
+
+[Issue #96](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/issues/96) · [halcyonmage](https://github.com/halcyonmage)
+
+## [v0.3.8](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.8) · 2026-12-31
+
+**日间模式Pro 成为默认皮肤，控制台新增 TeamSpeak 客户端防洪设置**
+
+- **外观**　新增日间模式Pro、夜间模式Pro，支持调整侧栏宽度、交换聊天和语音面板、在手机上切换服务器。保留原版日间和夜间入口。已有的个人选择和管理员指定的默认皮肤继续生效。
+- **深色配色**　更新 KAAK 和 Pro 皮肤包，修复语音指标、诊断事件、麦克风状态和自动增益控件混入浅色背景的问题。
+- **防洪管理**　首次进入后台会提示多人共用网关 IP 的影响。固定目标实例可在「TS 管理」的概览中查看和修改积分衰减、命令与 IP 拦截阈值。需要相应 Query 写权限，升级不会自动修改服务器。
+- **语音与连接**　改进语音激活时的开头补音、拥塞时的实时语音优先级和 WebRTC 重连。修正静音停发时的 RTP 序号跳跃，兼容通道支持带序号的 v5 下行，改善 TS6 切换频道后的状态同步。
+- **部署与文档**　支持将前端与受信任的网关分开部署，Android 继续使用本机网关。更新五种语言的文档、真实语音房间截图和皮肤开发指南。
 
 ## [v0.3.7](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.7) · 2026-12-27
 

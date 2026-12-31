@@ -1,6 +1,6 @@
-# 管理控制台与 TS 管理
+# 管理控制台与 TeamSpeak 设置
 
-WebSpeak 将所有日常运维配置都收口到了 `/admin` 网页后台，改动保存后持久化到 SQLite（`webspeak.db`），敏感凭据使用 `master.key` 加密保存。
+登录 `/admin` 可以配置网关、管理访客访问权限并检查活动会话。迁移前请备份整个数据目录，包括 `webspeak.db` 和 `master.key`。
 
 ## 管理台入口一览
 
@@ -8,8 +8,8 @@ WebSpeak 将所有日常运维配置都收口到了 `/admin` 网页后台，改�
 | --- | --- |
 | `/admin` | 实例总览、服务器与访问策略、WebRTC / 网络 / 语音与中继设置、邀请链接、活动会话、运行日志、诊断、数据备份与版本检查 |
 | `/admin/sounds` | 频道提示音管理（选择中/英文内置音频，或单独上传进入/离开/断线音效） |
-| `/admin/skins` | 内置皮肤与实例皮肤管理、默认皮肤设置、GitHub 皮肤商店安装与更新 |
-| `/admin/plugins` | 功能插件安装、代码审核、信任启用、公开/私密配置、固定快捷方式与应用运行时源站 |
+| [`/admin/skins`](/extensions/skins#manage) | 内置皮肤与实例皮肤管理、默认皮肤设置、GitHub 皮肤商店安装与更新 |
+| [`/admin/plugins`](/extensions/plugins#setup) | 功能插件安装、代码审核、信任启用、公开/私密配置、固定快捷方式与应用运行时源站 |
 | `/admin/ts-admin` | 可选的 TeamSpeak 管理连接（仅固定服务器模式可用） |
 
 ## 访问策略与目标解析
@@ -63,6 +63,14 @@ WebSpeak 的后台登录和访客语音连接**完全不依赖**此功能。普�
 - 封禁按成员 **UID** 创建，**绝不封禁网关共用 IP**，避免误伤其他通过 WebSpeak 连接的成员。
 - 凭据加密保存在服务端，管理 API 永远不向浏览器回传密码或 API Key。
 
+### TeamSpeak 客户端防洪 {#client-antiflood}
+
+首次登录管理后台时会提示共用网关 IP 的风险。确认后，此浏览器不再重复提示。仅查看提示不会更改服务器。
+
+1. 在固定目标模式下打开 `/admin/ts-admin`，使用有权修改防洪设置的 Query 账户连接，在概览中选择「TeamSpeak 客户端防洪」。
+2. 记录原值。每周期扣减积分决定积分消退速度，命令阈值限制客户端操作，IP 阈值限制新连接。公共服务器建议保留保护，只有正常加入或重连受到限制时才逐步调高 IP 阈值。
+3. 确认后只写入有改动的参数，对该虚拟服务器的所有客户端生效。缺少参数时无法编辑。若其他管理员已修改设置，请刷新后再确认。ServerQuery 的限流和白名单保持不变。
+
 ## 常用环境变量速查
 
 大多数配置推荐直接在 `/admin` 修改（数据库保存的值优先于环境变量）；以下环境变量常用于容器编排、代理与底层开关：
@@ -80,7 +88,7 @@ WebSpeak 的后台登录和访客语音连接**完全不依赖**此功能。普�
 | `WEBSPEAK_VOICE_ICE_TRANSPORT_POLICY` | ICE 策略：`all`（直连优先）或 `relay`（仅排障使用） | `all` |
 | `WEBSPEAK_SCREEN_SHARE_ICE_SERVERS` | 屏幕共享外部 ICE/TURN JSON 数组 | TeamSpeak STUN |
 | `WEBSPEAK_SCREEN_SFU` | 设为 `0` 并重启网关以关闭屏幕共享 SFU 自动兜底 | 启用（WebRTC 可用时） |
-| `WEBSPEAK_PLUGIN_PORT` / `HOST` | 功能插件运行时监听端口与地址 | `3042` / `0.0.0.0` |
+| `WEBSPEAK_PLUGIN_PORT` / `WEBSPEAK_PLUGIN_HOST` | 功能插件运行时监听端口与地址 | `3042` / `0.0.0.0` |
 | `WEBSPEAK_PLUGIN_PUBLIC_ORIGIN` | 功能插件独立 HTTPS 源站初始值 | 空 |
 | `WEBSPEAK_MODE` | 设为 `relay` 启动分布式中继节点 | 网关模式 |
 

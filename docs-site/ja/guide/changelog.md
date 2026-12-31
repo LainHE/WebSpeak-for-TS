@@ -1,6 +1,33 @@
 # 更新履歴
 
-各 WebSpeak リリースの主な変更点とアップグレード時の注意点です。配布アーカイブ全体と `SHA256SUMS.txt` は [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases) で公開しています。
+## 未リリース {#unreleased}
+
+以下は[メインブランチ](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/tree/master)の変更で、正式版 0.3.9 には含まれません。リリース済みのファイルとチェックサムは [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases) から入手できます。
+
+- [2 種類の Pro スキン](/ja/extensions/skins)を 1.0.3 に更新し、メニューの先頭に移動しました。スキン ID、利用者の選択、インスタンスの既定値は変わりません。
+- 両方の Pro スキンで、PC とスマートフォンのチャンネル一覧に表示する自分と他のメンバーの状態アイコンの位置を揃えました。表示幅が狭い場合は、名前が隠れないようにアイコンをその下に移します。 ([#98](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/pull/98))
+- ビルド時に `.wskin` から[必要なときだけ読み込むファイル](/ja/reference/skin-development#startup)を生成します。再読み込み時に標準の配色が一瞬表示される問題を修正しました。
+- スキン・言語メニュー、メンバーのラベル、発話表示、ドッキングしたアプリの角丸を修正しました。英語とドイツ語のホームでは文字サイズと間隔も調整しました。
+- 右パネルを閉じると、上部のツールバーから[アプリライブラリ](/ja/extensions/skins#apps)を開けます。音声ステータスの表示中にボタンが重複する問題も修正しました。
+
+## [v0.3.9](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.9) · 2026-12-31
+
+**TeamSpeak の ID 保存を初期設定のまま使うと、再読み込み後に UID が変わる問題を修正**
+
+- チェックボックスを一度も操作していなくても、同じサイトを開き直すと保存済みの ID を再利用します。インポートした ID も対象です。保存をオフにすると、従来どおり一時的な ID を使用します。
+- **更新時の注意**　元の ID がブラウザーに残っていれば、更新後に自動で復元されます。更新前にチェックを外したり、サイトデータを消去したりしないでください。すでに上書きされた場合は、以前エクスポートしたバックアップをインポートしてください。
+
+[Issue #96](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/issues/96) · [halcyonmage](https://github.com/halcyonmage)
+
+## [v0.3.8](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.8) · 2026-12-31
+
+**昼モード Pro を標準に変更し、管理画面に TeamSpeak のフラッド設定を追加**
+
+- **スキン**　昼モード Pro と夜モード Pro ではサイドバーの幅調整、チャットと音声パネルの入れ替え、モバイルでのサーバー切り替えが可能です。従来の両モードと、個人・管理者が選んだ設定も維持します。
+- **ダーク配色**　KAAK と Pro の音声指標、診断イベント、マイク状態、自動ゲイン調整に明るい背景が混ざる問題を修正しました。
+- **管理**　初回ログイン時にゲートウェイの共有 IP について案内します。接続先を固定し Query の書き込み権限があれば、TS 管理で減点とコマンド・IP 制限のしきい値を調整できます。更新時に TeamSpeak の設定は変わりません。
+- **音声**　話し始めの音声、混雑時のリアルタイム音声の優先処理、WebRTC の再接続、TS6 のチャンネル移動を改善しました。無音時の RTP 連番の飛びを修正し、互換モードは連番付き v5 の受信に対応しました。
+- **運用とガイド**　信頼済みゲートウェイと Web 画面を別々に配信できます。Android は引き続き内蔵ゲートウェイを使います。5 言語のガイドと実際の音声ルームの画像を更新しました。
 
 ## [v0.3.7](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.7) · 2026-12-27
 

@@ -19,15 +19,15 @@ home:
     - text: Установить WebSpeak
       link: /ru/guide/getting-started
   previews:
-    - text: Голосовой канал
+    - text: Дневной режим Pro
       src: /screenshots/webspeak-ru.png
-      alt: WebSpeak · Голосовой канал
+      alt: WebSpeak · Дневной режим Pro
     - text: Звук
       src: /screenshots/webspeak-ru-audio.png
       alt: WebSpeak · Звук
-    - text: Ночной режим
-      src: /screenshots/skin-night.png
-      alt: WebSpeak · Ночной режим
+    - text: Ночной режим Pro
+      src: /screenshots/webspeak-ru-night.png
+      alt: WebSpeak · Ночной режим Pro
     - text: Discord Voice
       src: /screenshots/skin-discord.png
       alt: WebSpeak · Discord Voice
@@ -40,6 +40,8 @@ home:
           link: /ru/config/audio-and-calls
         - text: Демонстрация экрана со звуком
           link: /ru/config/screen-sharing
+        - text: Скины и приложения
+          link: /ru/extensions/skins
         - text: Проблемы со связью и звуком
           link: /ru/faq/
     - title: Администраторам

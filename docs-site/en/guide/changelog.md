@@ -1,6 +1,33 @@
 # Changelog
 
-Key highlights and upgrade notes across WebSpeak releases. Full downloadable artifacts and `SHA256SUMS.txt` files are published on [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases).
+## Unreleased {#unreleased}
+
+The changes below are on the [main branch](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/tree/master) and are not part of release 0.3.9. Download published builds and checksums from [GitHub Releases](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases).
+
+- [Both Pro skins](/en/extensions/skins) are now at 1.0.3 and appear first in the selector. Skin IDs, personal choices and instance defaults stay the same.
+- In both Pro skins, your status icons now line up with other members’ icons on desktop and mobile. In narrow channel trees the icons move below the name to keep it readable. ([#98](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/pull/98))
+- The build generates [on-demand files](/en/reference/skin-development#startup) from the `.wskin` archives. This fixes a flash of the base colors on reload.
+- Restored rounded corners on the skin and language menus, member badges, speaking indicators and docked apps. Corrected text size and spacing on the English and German home pages.
+- The top toolbar now opens the [app library](/en/extensions/skins#apps) when the right pane is collapsed. Opening the voice status panel no longer adds a duplicate button.
+
+## [v0.3.9](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.9) · 2026-12-31
+
+**Keep the same TeamSpeak UID after a refresh when remembering an identity is enabled by default**
+
+- Returning to the same site now restores saved and imported identities even if you never touched the checkbox. Turning it off still uses a temporary identity.
+- **Upgrading** · The original identity is restored automatically if it is still in your browser. Keep the box checked and leave site data intact until you upgrade. If the identity was already overwritten, import a previously exported backup.
+
+[Issue #96](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/issues/96) · [halcyonmage](https://github.com/halcyonmage)
+
+## [v0.3.8](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.8) · 2026-12-31
+
+**Day mode Pro is now the default. Manage TeamSpeak client anti-flood from the console.**
+
+- **Skins** · Day mode Pro and Night mode Pro add resizable sidebars, swappable chat and voice panels and mobile server switching. Both original modes remain available. Saved user choices and administrator defaults are preserved.
+- **Dark colors** · Updated KAAK and Pro packages remove light patches from voice metrics, diagnostics, microphone status and automatic gain controls.
+- **Administration** · The first visit explains shared gateway IPs. In fixed-target mode, TS admin can adjust point reduction and command and IP thresholds with appropriate Query write permissions. Upgrading does not change TeamSpeak settings.
+- **Voice** · Improved speech onset, live audio priority under congestion, WebRTC recovery and TS6 channel changes. Silent intervals no longer create RTP sequence gaps. Compatibility audio supports sequenced v5 downlink.
+- **Deployment and guides** · Host the web client separately from a trusted gateway. Android keeps its embedded gateway. Updated the five-language documentation, live room screenshots and skin authoring guide.
 
 ## [v0.3.7](https://github.com/EchoSixHIYA/WebSpeak-client-for-TeamSpeak/releases/tag/v0.3.7) · 2026-12-27
 

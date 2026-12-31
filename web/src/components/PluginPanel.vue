@@ -146,6 +146,7 @@ const props = defineProps<{
   pluginRailLayout?: PluginRailLayout;
   isMobileViewport?: boolean;
   hideToolbar?: boolean;
+  externalShortcuts?: boolean;
   onHostInvoke?: (capability: PluginHostCapability, args: Record<string, string | number | boolean>) => Promise<unknown> | unknown;
 }>();
 const emit = defineEmits<{
@@ -214,6 +215,8 @@ watch([() => props.stageTarget, visible], ([target, shown], _, cleanup) => {
     applyDockStyle({
       left: box.left + 'px', top: box.top + 'px',
       width: box.width + 'px', height: box.height + 'px',
+      // The dock is teleported to body. Mirror the stage corners independently of scroll clipping.
+      borderRadius: targetStyle.borderRadius,
       clipPath: `inset(${top - box.top}px ${box.right - right}px ${box.bottom - bottom}px ${left - box.left}px)`,
     });
   }
@@ -269,7 +272,7 @@ const libraryGroups = computed(() => {
   if (!pinned.length) return other.length ? [{ id: 'all', label: '', entries: other }] : [];
   return [{ id: 'pinned', label: ui.value.pinned, entries: pinned }, ...(other.length ? [{ id: 'other', label: ui.value.otherApps, entries: other }] : [])];
 });
-const inlinePinnedApps = computed(() => (props.railTarget || props.presentation === 'drawer-side' ? [] : pinnedApps.value));
+const inlinePinnedApps = computed(() => (props.externalShortcuts || props.railTarget || props.presentation === 'drawer-side' ? [] : pinnedApps.value));
 const pluginRailList = ref<HTMLElement | null>(null);
 const pluginRailMenu = ref<{ appId: string; name: string; x: number; y: number } | null>(null);
 const pluginRailMenuItems = computed(() => {
@@ -519,7 +522,7 @@ function reveal() {
 function hideStage() {
   if (docked.value && visible.value) visible.value = false;
 }
-defineExpose({ reveal, hideStage, close, openLibrary });
+defineExpose({ reveal, hideStage, close, openLibrary, toggleApp: toggleShortcut, isAppOpen });
 const stageTitle = computed(() => appView.value ? current.value?.manifest.name ?? '' : '');
 watch([docked, current, visible, stageTitle, error], () => {
   emit('stage', {
